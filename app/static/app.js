@@ -3831,10 +3831,10 @@ function segBoardFilter() {
   f.punish = ''; f.harm = ''; f.broken = '';
   f.include_delisted = ''; f.include_index = '';
   f.layer = 'month'; f.window_no = '';
-  f.seg_n = $('#seg-n').value || '5';
+  f.seg_n = $('#seg-n').value || '4';
   f.seg_len = $('#seg-len').value || '5';
   f.seg_mean = $('#seg-mean').value || '5';
-  f.seg_all = $('#seg-all').checked ? '1' : '0';
+  f.seg_tol = $('#seg-tol') ? ($('#seg-tol').value || '1') : '1';
   return f;
 }
 
@@ -3904,16 +3904,38 @@ function oppSegHitCell(r) {
   const inHist = !!(S.segCtx && S.segCtx.month_in_history) && s.status === 'not_current';
   const done = !!(lv && lv.complete) && !inHist;
   const matched = done && (isDown ? lv.e_bp < 0 : lv.e_bp > 0);
-  const inclN = s.n_avail + 1;
-  const inclHit = s.n_valid + (matched ? 1 : 0);
-  const tip = '历史完整 ' + s.n_avail + ' 次，命中 ' + s.n_valid + ' 次；本月是下一次跟踪（有行情 ' +
-    s.n_seen + ' 次 / 全柱 ' + s.n_months + ' 次）' +
+  const hitN = (s.hit_n == null ? s.n_valid : s.hit_n);
+  const nAvail = s.n_avail;
+  const failN = Math.max(0, nAvail - hitN);
+  const rate = nAvail ? Math.round(hitN * 1000 / nAvail) / 10 : 0;
+  const tol = failN > 0;
+  const ratioCls = tol ? 'text-amber-400' : cls;
+  const inclN = nAvail + 1;
+  const inclHit = hitN + (matched ? 1 : 0);
+  // 错的那一次是哪个月：从 month_ids / month_rets 直接取，负值（下跌段为正值）即失败
+  let failTxt = '';
+  if (tol) {
+    const mids = String(s.month_ids || '').split(';');
+    const rets = String(s.month_rets || '').split(';');
+    const bad = [];
+    for (let i = 0; i < mids.length && i < rets.length; i++) {
+      const v = Number(rets[i]);
+      if (!Number.isFinite(v)) continue;
+      if (isDown ? v >= 0 : v <= 0) bad.push(mids[i] + ' ' + (v > 0 ? '+' : '') + (v * 100).toFixed(2) + '%');
+    }
+    if (bad.length) failTxt = '\n容错来源：' + bad.join('、');
+  }
+  const tip = '历史完整 ' + nAvail + ' 次，同向 ' + hitN + ' 次' +
+    (tol ? '（容错：错 ' + failN + ' 次，失败位置不限）' : '（严格 100%）') +
+    '；本月是下一次跟踪（有行情 ' +
+    s.n_seen + ' 次 / 全柱 ' + s.n_months + ' 次）' + failTxt +
     (done ? '\n含' + word + '重算：' + inclHit + '/' + inclN + '（' + word + ' ' +
       (lv.e_bp > 0 ? '+' : '') + (lv.e_bp / 100).toFixed(2) + '%，' +
       (matched ? '仍同向' : '已反向') + '）' : '');
   return '<div class="leading-tight text-center" title="' + esc(tip) + '">' +
-    '<div class="tabular-num font-bold ' + cls + '">' + s.n_valid + '/' + s.n_avail + '</div>' +
-    '<div class="' + cls + ' text-[9.5px] font-semibold">100%</div>' +
+    '<div class="tabular-num font-bold ' + ratioCls + '">' + hitN + '/' + nAvail + '</div>' +
+    '<div class="' + ratioCls + ' text-[9.5px] font-semibold">' + rate + '%' +
+      (tol ? ' · 容错1' : '') + '</div>' +
     (done ? '<div class="text-[9.5px] ' + (inclHit === inclN ? cls : 'text-amber-400') + '">含' + word + ' ' +
       inclHit + '/' + inclN + '</div>' : '') + '</div>';
 }
@@ -4055,6 +4077,14 @@ async function renderOpportunity() {
   S.opp = out;
   S.segCtx = out.seg_ctx || null;
   if (S.segMode) {
+    const tolSel = $('#seg-tol');
+    if (tolSel && out.seg_params && out.seg_params.tolerance_available === false) {
+      tolSel.value = '0';
+      tolSel.disabled = true;
+      tolSel.title = '基础库还没更新到容错版本：当前只显示严格 100% 段。';
+    } else if (tolSel) {
+      tolSel.disabled = false;
+    }
     const now = $('#seg-now');
     if (now) now.textContent = (S.segCtx ? S.segCtx.now_text : '') +
       (S.segCtx && S.segCtx.month_remain_days != null
@@ -4509,7 +4539,7 @@ function paintOpportunity(out) {
         ['seg_actual', mLabel + '实际', oppSegActualCell, 'center',
           '这一段在所选月份里真实走出来的结果（60 分钟线）。\n当前月进行中的是未走完的临时值；已走完的会写明与历史同向还是反向。\n历史月份的结果如果在冻结库里，会注明「已计入历史」。'],
         ['seg_hit', '段内命中', oppSegHitCell, 'center',
-          '这条段在历次同柱月里都同向：命中次数/可计算次数 = 100%；当前这段不计入历史分母。\n这段已走完时，第三行「含本月/含该月」= 历史命中数并入这一次的真实结果后重算。'],
+          '同向次数/可计算次数。严格段 = 100%；「容错1」= 4 次里 3 次同向、错 1 次（失败位置不限，5/6 次仍要求全对）。\n这段已走完时，第三行「含本月/含该月」= 历史同向数并入这一次的真实结果后重算。'],
         ['seg_mean', '段平均', oppSegMeanCell, 'center', '这条段在历次同柱月的平均收益（不是整月收益）。'],
         ['seg_min', '段最差', oppSegMinCell, 'center', '这条段在历次同柱月里最差的一次收益（不是整月）。'],
         ['seg_best', '最好一次', oppSegBestCell, 'center', '这条段在历次同柱月里最赚的一次收益（不是整月）。'],
@@ -8261,14 +8291,14 @@ async function init() {
       const dir = f.dir || 'up';
       const sp = new URLSearchParams();
       sp.set('direction', dir);
-      sp.set('n_min', f.seg_n || '5');
+      sp.set('n_min', f.seg_n || '4');
       sp.set('len_max', f.seg_len || '5');
       const meanNum = Number(f.seg_mean);
       if (Number.isFinite(meanNum) && meanNum > 0) {
         if (dir === 'down') sp.set('mean_max', String(-Math.abs(meanNum)));
         else sp.set('mean_min', String(meanNum));
       }
-      sp.set('all_sign', f.seg_all || '1');
+      sp.set('tol', f.seg_tol || '1');
       const pil = (S.opp && S.opp.months && S.opp.months[0] && S.opp.months[0].pillar)
         || (S.segCtx && S.segCtx.pillar)
         || (S.cal && S.cal.current && S.cal.current.month_pillar);
@@ -8276,7 +8306,7 @@ async function init() {
       window.location.href = '/api/seg/export?' + sp.toString();
     };
   }
-  ['#seg-dir', '#seg-n', '#seg-len', '#seg-mean', '#seg-all'].forEach((id) => {
+  ['#seg-dir', '#seg-n', '#seg-len', '#seg-mean', '#seg-tol'].forEach((id) => {
     const el = $(id);
     if (el) el.addEventListener('change', () => { if (S.segMode) renderOpportunity(); });
   });

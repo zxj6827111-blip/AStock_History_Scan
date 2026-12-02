@@ -55,7 +55,7 @@
         八
       </div>
       <h1 id="app-title" class="text-sm font-semibold tracking-wide whitespace-nowrap">八字流月 · 历史规律</h1>
-      <span id="ui-version" class="text-[10px] font-mono text-slate-400 border border-slate-700 px-1.5 py-0.5 rounded whitespace-nowrap cursor-pointer transition-colors" title="程序版本，点击可检查 GitHub 更新；数据版本见右侧「数据状态」">UI v1.9.3 · 2026-11-26</span>
+      <span id="ui-version" class="text-[10px] font-mono text-slate-400 border border-slate-700 px-1.5 py-0.5 rounded whitespace-nowrap cursor-pointer transition-colors" title="程序版本，点击可检查 GitHub 更新；数据版本见右侧「数据状态」">UI v1.9.4 · 2026-12-02</span>
     </div>
 
     <!-- 主导航：按「选股扫描 → 实战跟踪 → 专项视角 → 单股深潜」分组；保留隐藏的 #open-today 不动 -->
@@ -595,8 +595,8 @@
         <option value="down">方向：下跌</option>
       </select>
       <select id="seg-n" class="theme-input border rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap">
-        <option value="5" selected>命中 ≥5 次</option>
-        <option value="4">命中 ≥4 次</option>
+        <option value="4" selected>命中 ≥4 次</option>
+        <option value="5">命中 ≥5 次</option>
         <option value="3">命中 ≥3 次</option>
         <option value="6">命中 6 次</option>
       </select>
@@ -608,7 +608,11 @@
       <span class="rv-note">平均 ≥</span>
       <input id="seg-mean" type="number" value="5" step="0.5" class="theme-input border rounded-lg px-2 py-1.5 text-xs" style="width:76px">
       <span class="rv-note">%</span>
-      <label class="rv-note inline-flex items-center gap-1"><input id="seg-all" type="checkbox" checked> 每次都同向</label>
+      <select id="seg-tol" class="theme-input border rounded-lg px-2.5 py-1.5 text-xs whitespace-nowrap"
+              title="本期只放宽 4 次样本：4 次里 3 次同向、错 1 次（失败位置不限）；5/6 次仍要求全对。">
+        <option value="1" selected>容错：4 次错 1 次</option>
+        <option value="0">严格 100%</option>
+      </select>
       <div class="seg inline-flex p-0.5 rounded-lg theme-card-sub border border-slate-700 text-xs" id="seg-status-pills" role="group" aria-label="段状态筛选">
         <button data-v="all" type="button" class="on px-2 py-0.5 rounded-md font-semibold bg-indigo-600 text-white shadow-sm transition">全部</button>
         <button data-v="ongoing" type="button" class="px-2 py-0.5 rounded-md font-medium text-slate-400 hover:text-indigo-400 transition">进行中</button>
@@ -1038,7 +1042,7 @@
 
 <script src="/static/gua_card.js?v=gua3"></script>
 <script src="/static/nav_shell.js?v=1.0.3"></script>
-<script src="/static/app.js?v=1.9.7"></script>
+<script src="/static/app.js?v=1.9.8"></script>
 <script src="/static/v5_lowpoint.js?v=v5.10"></script>
 </body>
 </html>
