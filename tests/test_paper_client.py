@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -231,10 +232,13 @@ class TestClientPlanReport(ClientTestBase):
     def test_only_latest_daily_report_is_finalized(self):
         rdir = Path(self._tmp.name) / "reports"
         rdir.mkdir()
-        for date, session in (("2026-11-21", "PM"), ("2026-11-24", "PM")):
-            (rdir / f"survivor_{date}_1500_{session}.json").write_text(
+        now = config.now_bjt()
+        today = now.strftime("%F")
+        older = (now - timedelta(days=2)).strftime("%F")
+        for date in (older, today):
+            (rdir / f"survivor_{date}_1500_PM.json").write_text(
                 json.dumps({"schema": "survivor_report_v1", "asof_date": date,
-                            "session": session, "month_id": "2026-M10"}),
+                            "session": "PM", "month_id": "2026-M10"}),
                 encoding="utf-8")
         calls = []
 
@@ -248,17 +252,19 @@ class TestClientPlanReport(ClientTestBase):
             out = client.finalize_new_reports()
         self.assertEqual(out["status"], "ok")
         self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0].endswith("survivor_2026-11-24_1500_PM.json"))
+        self.assertTrue(calls[0].endswith(f"survivor_{today}_1500_PM.json"))
         state = json.loads((self.private / "client_reports.json").read_text(
             encoding="utf-8"))
-        self.assertEqual(state["processed"]["survivor_2026-11-21_1500_PM.json"]
+        self.assertEqual(state["processed"][f"survivor_{older}_1500_PM.json"]
                          ["status"], "skip_superseded")
 
     def test_busy_report_is_retried_not_marked(self):
         rdir = Path(self._tmp.name) / "reports"
         rdir.mkdir()
-        (rdir / "survivor_2026-11-24_1500_PM.json").write_text(
-            json.dumps({"schema": "survivor_report_v1", "asof_date": "2026-11-24",
+        today = config.now_bjt().strftime("%F")
+        name = f"survivor_{today}_1500_PM.json"
+        (rdir / name).write_text(
+            json.dumps({"schema": "survivor_report_v1", "asof_date": today,
                         "session": "PM", "month_id": "2026-M10"}),
             encoding="utf-8")
         with mock.patch.object(client, "_reports_dir", return_value=rdir), \
@@ -268,8 +274,7 @@ class TestClientPlanReport(ClientTestBase):
         state_path = self.private / "client_reports.json"
         if state_path.is_file():
             state = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertNotIn("survivor_2026-11-24_1500_PM.json",
-                             state.get("processed") or {})
+            self.assertNotIn(name, state.get("processed") or {})
 
 
 class TestMarketAsOfCarryForward(ClientTestBase):
