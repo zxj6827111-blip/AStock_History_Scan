@@ -95,8 +95,30 @@ def main() -> int:
             man = json.loads(zf.read("manifest.json").decode("utf-8"))
         except KeyError:
             raise SystemExit("包内缺少 manifest.json")
-        if man.get("schema") != "astock_seg_pack_v1":
+        if man.get("schema") not in ("astock_seg_pack_v1", "astock_seg_pack_v2",
+                                     "astock_seg_base_v2"):
             raise SystemExit(f"未知包格式：{man.get('schema')}")
+        full = man.get("schema") == "astock_seg_base_v2"
+        if full and not args.dry_run:
+            pq = root / "slot88_full_market_v1/data/parquet_n3"
+            bak = root / "_update_backup" / f"seg_{stamp}"
+            bak.mkdir(parents=True, exist_ok=True)
+            if pq.is_dir():
+                os.replace(pq, bak / "parquet_n3_prev")
+            delta = root / "slot88_full_market_v1/data/seg_delta"
+            if delta.is_dir():
+                os.replace(delta, bak / "seg_delta_prev")
+            log(f"全量基础库：旧 parquet_n3 / seg_delta 已备份到 {bak}")
+        if man.get("schema") == "astock_seg_pack_v2":
+            meta_path = root / "slot88_full_market_v1/data/seg_meta.json"
+            try:
+                local = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                local = {}
+            if local.get("schema") != "astock_seg_meta_v2":
+                raise SystemExit(
+                    "[需全量] 本地 100%段基础库还是旧 schema，不能只装 v2 增量；"
+                    "请先替换 slot88_full_market_v1/data/parquet_n3 基础库")
         files = man.get("files") or []
         if not files:
             raise SystemExit("包内没有文件清单")
@@ -123,12 +145,20 @@ def main() -> int:
     delta_dir = root / "slot88_full_market_v1/data/seg_delta"
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        dman = json.loads((delta_dir / "manifest.json").read_text(encoding="utf-8"))
-        for name in (dman.get("pillars") or {}):
-            if not (delta_dir / f"{name}.parquet").is_file():
-                raise SystemExit(f"安装后缺增量分片：{name}.parquet")
-        log(f"完成：库边界 {meta.get('library_last_month')}，"
-            f"替换柱 {', '.join(sorted((dman.get('pillars') or {})))}")
+        if full:
+            pq = root / "slot88_full_market_v1/data/parquet_n3"
+            n_parts = len(list(pq.glob("part_*.parquet")))
+            if n_parts == 0:
+                raise SystemExit("全量安装后 parquet_n3 没有分片")
+            log(f"完成：全量基础库 {n_parts} 个分片，库边界 {meta.get('library_last_month')}，"
+                f"schema {meta.get('schema')}")
+        else:
+            dman = json.loads((delta_dir / "manifest.json").read_text(encoding="utf-8"))
+            for name in (dman.get("pillars") or {}):
+                if not (delta_dir / f"{name}.parquet").is_file():
+                    raise SystemExit(f"安装后缺增量分片：{name}.parquet")
+            log(f"完成：库边界 {meta.get('library_last_month')}，"
+                f"替换柱 {', '.join(sorted((dman.get('pillars') or {})))}")
     except (OSError, ValueError) as exc:
         raise SystemExit(f"安装后自检失败：{exc}")
     log("页面刷新后，100%段页的条数与抽屉历史线应立刻变化（换文件不用重启服务）。")

@@ -1,7 +1,9 @@
 """100% 段页面的只读查询后端。
 
-数据来自 slot88_full_market_v1 的 Parquet 分片（2.2GB，列式），用 DuckDB 只读扫描；
-不打开 16.4GB 的 SQLite，也不写任何库。名称从主库 securities 只读补齐。
+数据来自 slot88_full_market_v1 的 Parquet 分片（约 3.7GB，列式），用 DuckDB 只读扫描；
+不打开 30GB 的 SQLite，也不写任何库。名称从主库 securities 只读补齐。
+库内除严格 100% 段外，还带 n=4 的 3/4 容错段（up_n/down_n/exact 三列）；
+旧基础库没有这三列时自动降级为「只显示严格 100%」，不报错。
 """
 from __future__ import annotations
 
@@ -153,9 +155,16 @@ def _delta_state() -> tuple[frozenset, dict]:
     return _DELTA_CACHE["pillars"], rows
 
 
+_TOL_AVAILABLE = False
+
+
 def _ensure_seg_view() -> str:
-    """统一数据源：基础库排除被增量替换的柱，再 UNION 增量分片。"""
-    global _VIEW_STAMP
+    """统一数据源：基础库排除被增量替换的柱，再 UNION 增量分片。
+
+    视图统一多出两列：hit_n（该方向同向次数）与 exact（1=严格 100%）。
+    旧基础库没有 up_n/down_n/exact 三列时用 n_valid/1 兜底，容错开关自动降级。
+    """
+    global _VIEW_STAMP, _TOL_AVAILABLE
     stamp = _seg_stamp()
     if _VIEW_STAMP == stamp:
         return "seg_all"
@@ -163,18 +172,34 @@ def _ensure_seg_view() -> str:
     pillars, _ = _delta_state()
     with _LOCK:
         con = _con()
+        cols = {r[0] for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{base}')").fetchall()}
+        tol = {"up_n", "down_n", "exact"} <= cols
+        _TOL_AVAILABLE = tol
+        if tol:
+            hit = ", CASE WHEN direction='up' THEN up_n ELSE down_n END AS hit_n"
+            base_sel = f"SELECT *{hit} FROM read_parquet('{base}')"
+            delta_sel = f"SELECT *{hit} FROM read_parquet"
+        else:
+            base_sel = (f"SELECT *, n_valid AS hit_n, 1 AS exact "
+                        f"FROM read_parquet('{base}')")
+            delta_sel = "SELECT *, n_valid AS hit_n, 1 AS exact FROM read_parquet"
         if pillars:
             excl = ",".join("'" + p.replace("'", "''") + "'" for p in sorted(pillars))
             delta = (SEG_DELTA_DIR / "*.parquet").as_posix().replace("'", "''")
             con.execute(
                 f"CREATE OR REPLACE VIEW seg_all AS "
-                f"SELECT * FROM read_parquet('{base}') WHERE pillar NOT IN ({excl}) "
-                f"UNION ALL SELECT * FROM read_parquet('{delta}')")
+                f"{base_sel} WHERE pillar NOT IN ({excl}) "
+                f"UNION ALL {delta_sel}('{delta}')")
         else:
-            con.execute(f"CREATE OR REPLACE VIEW seg_all AS "
-                        f"SELECT * FROM read_parquet('{base}')")
+            con.execute(f"CREATE OR REPLACE VIEW seg_all AS {base_sel}")
     _VIEW_STAMP = stamp
     return "seg_all"
+
+
+def tolerance_available() -> bool:
+    _ensure_seg_view()
+    return _TOL_AVAILABLE
 
 
 def _probe_frontier() -> tuple[str, frozenset[str]] | None:
@@ -301,7 +326,7 @@ def _params(q: dict) -> dict:
     direction = _first(q, "direction", "up").lower()
     if direction not in ("up", "down"):
         raise SegError("direction 只能是 up 或 down")
-    n_min = _int(q, "n_min", 5, 1, 6)
+    n_min = _int(q, "n_min", 4, 1, 6)
     n_max = _int(q, "n_max", 0, 0, 6)
     len_min = _float(q, "len_min", 1.0) or 1.0
     len_max = _float(q, "len_max", 5.0) or 5.0
@@ -328,7 +353,8 @@ def _params(q: dict) -> dict:
         "mean_max": _float(q, "mean_max"),
         "min_min": _float(q, "min_min"),
         "max_max": _float(q, "max_max"),
-        "all_sign": 1 if _first(q, "all_sign", "1") not in ("0", "false") else 0,
+        # 兼容旧链接的 all_sign：不再使用；tol=1 表示包含 n=4 的 3/4 容错段
+        "tol": _int(q, "tol", 1, 0, 1),
         "pillar": pillar, "code": code, "sort": sort, "order": order,
         "limit": _int(q, "limit", 100, 1, 500),
         "offset": _int(q, "offset", 0, 0, 5000),
@@ -351,8 +377,11 @@ def _where(p: dict) -> tuple[str, list]:
         w.append("min_pct >= ?"); a.append(p["min_min"])
     if p["max_max"] is not None:
         w.append("max_pct <= ?"); a.append(p["max_max"])
-    if p["all_sign"]:
-        w.append("min_pct > 0" if p["direction"] == "up" else "max_pct < 0")
+    if p["tol"]:
+        # 库内只有 exact 与 n=4 的 3/4；后续扩 5/6 时这条会自动接上
+        w.append("hit_n >= n_valid - 1")
+    else:
+        w.append("exact = 1")
     if p["pillar"]:
         w.append("pillar = ?"); a.append(p["pillar"])
     if p["code"]:
@@ -363,8 +392,9 @@ def _where(p: dict) -> tuple[str, list]:
 def _order(p: dict) -> str:
     d = "ASC" if p["order"] == "asc" else "DESC"
     if p["sort"] == "score":
-        # 次数优先：永远先看 5/5、6/6；同次数再按方向取最有利的一端
-        return f"n_valid DESC, mean_pct {'ASC' if p['direction'] == 'down' else 'DESC'}"
+        # 次数优先；同次数严格 100% 排在容错段前面，再按方向取最有利的一端
+        return (f"n_valid DESC, exact DESC, "
+                f"mean_pct {'ASC' if p['direction'] == 'down' else 'DESC'}")
     col = {"mean": "mean_pct", "median": "median_pct", "min": "min_pct",
            "length": "length_days", "year": "year_max"}[p["sort"]]
     return f"{col} {d}"
@@ -372,7 +402,7 @@ def _order(p: dict) -> str:
 
 _COLS = ("code,pillar,direction,n_valid,n_seen,n_months,n_avail,length_days,length_bars,"
          "start_day,start_time,end_day,end_time,mean_pct,median_pct,min_pct,max_pct,"
-         "year_min,year_max,month_ids,month_rets")
+         "year_min,year_max,month_ids,month_rets,hit_n,exact")
 
 
 def _fetch(p: dict, limit: int, offset: int) -> list[dict]:
@@ -419,10 +449,13 @@ def meta() -> dict:
         "n_down": int(m.get("n_down", 0)),
         "n_stocks": int(m.get("n_stocks_with_segments", 0)),
         "n_identities": int(m.get("n_identities", 0)),
+        "n_tol_up": int(m.get("n_tol_up", 0)),
+        "n_tol_down": int(m.get("n_tol_down", 0)),
         "months": f"2000-M06 至 {m.get('library_last_month') or '2026-M05'}",
         "pillars": PILLARS,
-        "defaults": {"direction": "up", "n_min": 5, "len_max": 5,
-                     "mean_min": 5, "all_sign": 1, "sort": "score"},
+        "tolerance_available": tolerance_available(),
+        "defaults": {"direction": "up", "n_min": 4, "len_max": 5,
+                     "mean_min": 5, "tol": 1, "sort": "score"},
     }
 
 
@@ -442,7 +475,7 @@ def count(q: dict) -> dict:
     p = _params(q)
     key = (p["direction"], p["n_min"], p["n_max"], p["len_min"], p["len_max"],
            p["mean_min"], p["mean_max"], p["min_min"], p["max_max"],
-           p["all_sign"], p["pillar"], p["code"])
+           p["tol"], p["pillar"], p["code"])
     key = (*key, _seg_stamp())
     if key in _COUNT_CACHE:
         return {"count": _COUNT_CACHE[key], "cached": True}
@@ -466,14 +499,19 @@ def export_csv(q: dict) -> tuple[bytes, str]:
     buf = io.StringIO()
     buf.write("\ufeff")
     w = csv.writer(buf)
-    w.writerow(["代码", "名称", "流月柱", "方向", "命中次数", "有行情次数", "全柱次数",
+    w.writerow(["代码", "名称", "流月柱", "方向", "可计算次数", "命中次数", "命中率%", "错次", "容错",
+                "有行情次数", "全柱次数",
                 "长度天数", "起点日", "起点时间", "终点日", "终点时间",
                 "平均%", "中位%", "最差%", "最好%", "最早年", "最晚年",
                 "命中月份", "各次收益%"])
     for r in rows:
+        hit = int(r.get("hit_n", r["n_valid"]))
+        n = int(r["n_valid"])
         w.writerow([r["code"], r.get("name", ""), r["pillar"],
                     "涨" if r["direction"] == "up" else "跌",
-                    r["n_valid"], r["n_seen"], r["n_months"], r["length_days"],
+                    n, hit, round(hit * 100.0 / n, 2) if n else 0,
+                    n - hit, "容错" if int(r.get("exact", 1)) == 0 else "",
+                    r["n_seen"], r["n_months"], r["length_days"],
                     r["start_day"], r["start_time"], r["end_day"], r["end_time"],
                     round(r["mean_pct"], 4), round(r["median_pct"], 4),
                     round(r["min_pct"], 4), round(r["max_pct"], 4),
@@ -538,7 +576,7 @@ _SEGMENTS_CACHE: dict[tuple, list[dict]] = {}
 
 
 def _segments(pillar: str, direction: str, n_min: int, len_max: float,
-              mean_min: float, all_sign: int, now_pos: float | None) -> list[dict]:
+              mean_min: float, tol: int, now_pos: float | None) -> list[dict]:
     up = direction == "up"
     where = ["pillar = ?", "direction = ?", "n_valid >= ?", "length_days <= ?"]
     args: list = [pillar, direction, n_min, len_max]
@@ -547,13 +585,15 @@ def _segments(pillar: str, direction: str, n_min: int, len_max: float,
             where.append("mean_pct >= ?"); args.append(mean_min)
         else:
             where.append("mean_pct <= ?"); args.append(-abs(mean_min))
-    if all_sign:
-        where.append("min_pct > 0" if up else "max_pct < 0")
+    if tol:
+        where.append("hit_n >= n_valid - 1")
+    else:
+        where.append("exact = 1")
     md = "DESC" if up else "ASC"
     pref = "-mean_pct" if up else "mean_pct"
     # 相同档位内重复进入/切换页面时，不重复扫描 Parquet。now_pos 每到新档位会变化，
     # 段库基础分片或增量文件更新也会换 key；返回浅拷贝，调用方附加 _seg 不污染缓存。
-    cache_key = (pillar, direction, n_min, len_max, mean_min, all_sign, now_pos, _seg_stamp())
+    cache_key = (pillar, direction, n_min, len_max, mean_min, tol, now_pos, _seg_stamp())
     cached = _SEGMENTS_CACHE.get(cache_key)
     if cached is not None:
         return [dict(r) for r in cached]
@@ -561,7 +601,7 @@ def _segments(pillar: str, direction: str, n_min: int, len_max: float,
       WITH base AS (
         SELECT code,pillar,direction,n_valid,n_seen,n_months,n_avail,length_days,
                start_day,start_time,end_day,end_time,mean_pct,median_pct,min_pct,max_pct,
-               year_min,year_max,month_ids,month_rets,s,e
+               year_min,year_max,month_ids,month_rets,hit_n,exact,s,e
         FROM seg_all WHERE {' AND '.join(where)}
       ),
       ranked AS (
@@ -573,7 +613,7 @@ def _segments(pillar: str, direction: str, n_min: int, len_max: float,
       picked AS (
         SELECT *, ROW_NUMBER() OVER (
           PARTITION BY code
-          ORDER BY pr,
+          ORDER BY pr, exact DESC,
             CASE WHEN ? IS NULL THEN 0 WHEN s <= ? AND e >= ? THEN {pref} ELSE 0 END,
             CASE WHEN s > ? THEN s ELSE -e END,
             mean_pct {md}, s, e) AS rn
@@ -628,6 +668,9 @@ def _attach_status(rows: list[dict], now_pos: float | None, ctx: dict,
             "delta_days": None if delta is None else round(delta, 2),
             "n_valid": r["n_valid"], "n_avail": r["n_avail"], "n_seen": r["n_seen"],
             "n_months": r["n_months"],
+            "hit_n": int(r.get("hit_n", r["n_valid"])),
+            "fail_n": int(r["n_valid"]) - int(r.get("hit_n", r["n_valid"])),
+            "exact": int(r.get("exact", 1)),
             "length_days": r["length_days"], "mean_pct": r["mean_pct"],
             "median_pct": r["median_pct"], "min_pct": r["min_pct"], "max_pct": r["max_pct"],
             "start_day": r["start_day"], "start_time": r["start_time"],
@@ -665,10 +708,10 @@ def board(q: dict) -> dict:
     direction = _first(q, "dir", "up").lower()
     if direction not in ("up", "down"):
         direction = "up"
-    n_min = _int(q, "seg_n", 5, 3, 6)
+    n_min = _int(q, "seg_n", 4, 3, 6)
     len_max = float(_float(q, "seg_len", 5.0) or 5.0)
     mean_min = float(_float(q, "seg_mean", 5.0) or 0.0)
-    all_sign = 0 if _first(q, "seg_all", "1") in ("0", "false") else 1
+    tol = _int(q, "seg_tol", 1, 0, 1)
     cap = _int(q, "cap", 500, 1, 500)
     flt2 = {k: _first(q, k) for k in BOARD_KEYS}
     flt2.update({"months": "1", "layer": "month", "offset": str(offset),
@@ -682,7 +725,7 @@ def board(q: dict) -> dict:
         pillar = entry["month_pillar"]
         ctx = _live_now(offset)
         now_pos = ctx.get("now_pos") if ctx.get("status") == "ok" else None
-        segs = _segments(pillar, direction, n_min, len_max, mean_min, all_sign, now_pos)
+        segs = _segments(pillar, direction, n_min, len_max, mean_min, tol, now_pos)
         total = len(segs)
         picked = segs[:cap]
         codes = [r["code"] for r in picked]
@@ -750,7 +793,8 @@ def board(q: dict) -> dict:
                                            or entry["month_id"] in lib_extra),
                       "gaps": [g for g in _gaps() if g.get("pillar") == pillar]}
     out["seg_params"] = {"n_min": n_min, "len_max": len_max,
-                         "mean_min": mean_min, "all_sign": all_sign,
+                         "mean_min": mean_min, "tol": tol,
+                         "tolerance_available": tolerance_available(),
                          "direction": direction, "cap": cap}
     return out
 
@@ -1114,7 +1158,8 @@ def _seg_stats(r: dict, direction: str) -> dict:
         "stab": {"level": level, "cn": level_cn, "reason": reason, "n": n,
                  "margin": margin, "share": share, "range": rng},
         "cons": {"level": cons_level, "cv": cv, "min": margin, "n": n, "total": n,
-                 "reverse": 0, "floor": floor},
+                 "reverse": max(0, int(r.get("n_valid", n)) - int(r.get("hit_n", n))),
+                 "floor": floor},
     }
 
 

@@ -53,12 +53,15 @@ LEN = (E_ARR - S_ARR + 1).astype(np.int16)
 TIMES = ("09:30", "10:30", "13:00", "14:00")
 ENDS = ("10:30", "11:30", "14:00", "15:00")
 MIN_N = 3
+MIN_N = 3
+# 与 s04 一致：4 次样本允许「恰好错 1 次」（3/4）。二期扩 (4,5,6) 时同步改。
+TOL_N = (4,)
 COLS = ["code", "mkt", "pillar", "direction", "n_months", "n_seen", "n_valid", "n_avail",
         "s", "e", "length_bars", "length_days",
         "start_day", "start_time", "end_day", "end_time",
         "mean_pct", "median_pct", "min_pct", "max_pct",
         "year_min", "year_max", "year_span", "first_month", "last_month",
-        "month_ids", "month_rets", "cycle_years"]
+        "month_ids", "month_rets", "cycle_years", "up_n", "down_n", "exact"]
 
 
 def log(m: str) -> None:
@@ -200,8 +203,13 @@ def census_group(lg, vd, need, seen_m):
     up = ((ret > 1e-12) & ok).sum(axis=0).astype(np.int32)
     down = ((ret < -1e-12) & ok).sum(axis=0).astype(np.int32)
     strict = (n_valid == n_avail) & (n_valid >= MIN_N)
-    all_up = (n_valid > 0) & (up == n_valid)
-    all_down = (n_valid > 0) & (down == n_valid)
+    exact_up = (n_valid > 0) & (up == n_valid)
+    exact_down = (n_valid > 0) & (down == n_valid)
+    tol_ok = np.isin(n_valid, np.asarray(TOL_N, dtype=np.int32))
+    tol_up = tol_ok & (up == n_valid - 1)
+    tol_down = tol_ok & (down == n_valid - 1)
+    up_flags = strict & (exact_up | tol_up)
+    down_flags = strict & (exact_down | tol_down)
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -210,7 +218,8 @@ def census_group(lg, vd, need, seen_m):
         med = np.ma.median(ma, axis=0).filled(np.nan)
         mn = np.ma.min(ma, axis=0).filled(np.nan)
         mx = np.ma.max(ma, axis=0).filled(np.nan)
-    return all_up & strict, all_down & strict, mean, np.asarray(med), np.asarray(mn), np.asarray(mx), n_valid, n_avail, ok, ret
+    return (up_flags, down_flags, up, down, mean, np.asarray(med), np.asarray(mn),
+            np.asarray(mx), n_valid, n_avail, ok, ret)
 
 
 def stage_rows() -> None:
@@ -268,7 +277,7 @@ def stage_rows() -> None:
     for si, ident in enumerate(idents):
         code, mkt = meta_map.get(ident, (ident, "SH" if ident.endswith(".SH") else "SZ"))
         seen = valid[si].any(axis=1)
-        up3, down3, mean, med, mn_, mx, nv, na, ok, ret = census_group(
+        up3, down3, upn, dwn, mean, med, mn_, mx, nv, na, ok, ret = census_group(
             logret[si], valid[si], need4, seen)
         month_arr = np.array(months)
         for direction, flags in (("up", up3), ("down", down3)):
@@ -279,6 +288,7 @@ def stage_rows() -> None:
                 years = [int(str(month_arr[i])[:4]) for i in mm]
                 s_, e_ = int(S_ARR[j]), int(E_ARR[j])
                 L = int(LEN[j])
+                hit = int(upn[j]) if direction == "up" else int(dwn[j])
                 rows.append((code, mkt, PILLAR, direction, len(months), int(seen.sum()),
                              int(nv[j]), int(na[j]), s_, e_, L, L / 4,
                              s_ // 4 + 1, TIMES[s_ % 4], e_ // 4 + 1, ENDS[e_ % 4],
@@ -286,7 +296,8 @@ def stage_rows() -> None:
                              float(mn_[j] * 100), float(mx[j] * 100),
                              min(years), max(years), max(years) - min(years),
                              str(month_arr[mm[0]]), str(month_arr[mm[-1]]),
-                             ids_s, rets_s, 5))
+                             ids_s, rets_s, 5, int(upn[j]), int(dwn[j]),
+                             1 if hit == int(nv[j]) else 0))
     df = pd.DataFrame(rows, columns=COLS)
     path = os.path.join(WORK, f"new_rows_{PILLAR}.parquet")
     df.to_parquet(path, index=False)
@@ -363,11 +374,14 @@ def stage_apply() -> None:
         "SELECT 'n_segments', count(*) FROM segments UNION ALL "
         "SELECT 'n_up', count(*) FROM segments WHERE direction='up' UNION ALL "
         "SELECT 'n_down', count(*) FROM segments WHERE direction='down' UNION ALL "
+        "SELECT 'n_tol_up', count(*) FROM segments WHERE direction='up' AND exact=0 UNION ALL "
+        "SELECT 'n_tol_down', count(*) FROM segments WHERE direction='down' AND exact=0 UNION ALL "
         "SELECT 'n_stocks', count(DISTINCT code) FROM segments").fetchall())
     stats["n_identities"] = len(idents)
     stats["created_bjt"] = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     stats["library_last_month"] = MONTH
     stats["library_extra_months"] = "2026-M06,2026-M07,2026-M08,2026-M09"
+    stats["schema"] = "astock_seg_meta_v2"
     stats["source"] = f"{FACTS60} + {MONTH} panel (live_60m)"
     cur.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                     [(k, str(v)) for k, v in stats.items()])
@@ -431,14 +445,27 @@ def stage_publish() -> None:
         meta = dict(con.execute("SELECT key,value FROM meta").fetchall())
     finally:
         con.close()
+    try:
+        cur_meta = json.load(open(SEG_META, encoding="utf-8"))
+    except (OSError, ValueError):
+        cur_meta = {}
+    extra_raw = (meta.get("library_extra_months")
+                 or cur_meta.get("library_extra_months") or "")
+    extra = [x.strip() for x in str(extra_raw).split(",") if x.strip()]
+    if MONTH not in extra:
+        extra.append(MONTH)
     seg_meta = {
-        "schema": "astock_seg_meta_v1",
+        "schema": "astock_seg_meta_v2",
+        "tolerance": "n_valid=4 with exactly 1 non-same-direction month (any position)",
         "library_last_month": meta.get("library_last_month", MONTH),
-        "library_extra_months": meta.get("library_extra_months", ""),
+        "library_extra_months": ",".join(extra),
         "n_segments": int(meta.get("n_segments", 0)),
         "n_up": int(meta.get("n_up", 0)),
         "n_down": int(meta.get("n_down", 0)),
+        "n_tol_up": int(meta.get("n_tol_up", 0)),
+        "n_tol_down": int(meta.get("n_tol_down", 0)),
         "n_stocks": int(meta.get("n_stocks_with_segments", 0)),
+        "n_stocks_with_segments": int(meta.get("n_stocks_with_segments", 0)),
         "n_identities": int(meta.get("n_identities", 0)),
         "built_at_bjt": datetime.now(BJT).isoformat(timespec="seconds"),
     }
@@ -565,6 +592,13 @@ def stage_verify() -> None:
             changed += 1
     log(f"旧 5 次前缀比对：变化 {changed} 行，未匹配 {unmatched} 行（未匹配=旧月不满足严格 100% 但新月补足后入列，属正常）")
     log(f"n_months 分布：{new.n_months.value_counts().to_dict()}")
+    tol = new[new.exact == 0]
+    bad_tol = tol[(tol.n_valid != 4)
+                  | ((tol.direction == "up") & (tol.up_n != 3))
+                  | ((tol.direction == "down") & (tol.down_n != 3))]
+    if len(bad_tol):
+        raise SystemExit(f"容错行不满足 n=4/3 口径：{len(bad_tol)} 行，例：{bad_tol.head(3).to_dict('records')}")
+    log(f"容错行 {len(tol):,}：n=4 且恰好 1 次反向，口径通过")
 
     con = duckdb.connect()
     tot = con.execute(f"SELECT count(*) FROM read_parquet('{PARQ}/*.parquet')").fetchone()[0]
@@ -580,13 +614,59 @@ def stage_verify() -> None:
     log("verify 完成")
 
 
+def stage_sqlite() -> None:
+    """月度轻量路径：只把新柱替换进正式 SQLite，不重建 4GB parquet/32GB 库。"""
+    new = pd.read_parquet(os.path.join(WORK, f"new_rows_{PILLAR}.parquet"))
+    backup = OUT_DB + ".bak_" + datetime.now(BJT).strftime("%Y%m%d_%H%M%S")
+    shutil.copy2(OUT_DB, backup)
+    con_db = sqlite3.connect(OUT_DB)
+    con_db.execute("PRAGMA synchronous=OFF")
+    cur = con_db.cursor()
+    cur.execute("BEGIN")
+    cur.execute("DELETE FROM segments WHERE pillar=?", (PILLAR,))
+    log(f"SQLite 删除旧{PILLAR}行 {cur.rowcount:,} 行（备份 {backup}）")
+    cols = ",".join(COLS)
+    ph = ",".join("?" for _ in COLS)
+    cur.executemany(f"INSERT INTO segments({cols}) VALUES({ph})",
+                    new.itertuples(index=False, name=None))
+    con_db.commit()
+    stats = dict(con_db.execute(
+        "SELECT 'n_segments', count(*) FROM segments UNION ALL "
+        "SELECT 'n_up', count(*) FROM segments WHERE direction='up' UNION ALL "
+        "SELECT 'n_down', count(*) FROM segments WHERE direction='down' UNION ALL "
+        "SELECT 'n_tol_up', count(*) FROM segments WHERE direction='up' AND exact=0 UNION ALL "
+        "SELECT 'n_tol_down', count(*) FROM segments WHERE direction='down' AND exact=0 UNION ALL "
+        "SELECT 'n_stocks', count(DISTINCT code) FROM segments UNION ALL "
+        "SELECT 'n_stocks_with_segments', count(DISTINCT code) FROM segments").fetchall())
+    stats["created_bjt"] = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
+    stats["library_last_month"] = MONTH
+    try:
+        old_extra = dict(con_db.execute(
+            "SELECT key,value FROM meta WHERE key='library_extra_months'").fetchall())
+        extra = [x for x in str(old_extra.get("library_extra_months") or "").split(",") if x]
+    except sqlite3.Error:
+        extra = []
+    if MONTH not in extra:
+        extra.append(MONTH)
+    stats["library_extra_months"] = ",".join(extra)
+    stats["schema"] = "astock_seg_meta_v2"
+    stats["rule"] = "n_valid=n_avail>=3; exact 100% up/down; tolerance n=4 with 3/4"
+    cur.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                    [(k, str(v)) for k, v in stats.items()])
+    con_db.commit()
+    n = con_db.execute("SELECT count(*) FROM segments WHERE pillar=?", (PILLAR,)).fetchone()[0]
+    con_db.close()
+    log(f"SQLite 增量完成：{PILLAR} {n:,} 行；meta 已更新")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True,
-                    choices=["panel", "rows", "apply", "swap", "publish", "verify"])
+                    choices=["panel", "rows", "apply", "swap", "publish", "verify", "sqlite"])
     a = ap.parse_args()
     {"panel": stage_panel, "rows": stage_rows, "apply": stage_apply,
-     "swap": stage_swap, "publish": stage_publish, "verify": stage_verify}[a.stage]()
+     "swap": stage_swap, "publish": stage_publish, "verify": stage_verify,
+     "sqlite": stage_sqlite}[a.stage]()
     return 0
 
 

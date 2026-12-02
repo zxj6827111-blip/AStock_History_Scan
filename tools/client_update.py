@@ -485,9 +485,22 @@ def _apply_seg_pack(root: Path, base: str, token: str, man: dict, state: dict,
         except KeyError:
             tmp.unlink(missing_ok=True)
             raise ValueError("增量包缺少 manifest.json")
-        if pm.get("schema") != "astock_seg_pack_v1":
+        if pm.get("schema") not in ("astock_seg_pack_v1", "astock_seg_pack_v2"):
             tmp.unlink(missing_ok=True)
             raise ValueError(f"未知增量包格式：{pm.get('schema')}")
+        if pm.get("schema") == "astock_seg_pack_v2":
+            local = {}
+            try:
+                local = json.loads(
+                    (root / "slot88_full_market_v1/data/seg_meta.json")
+                    .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            if local.get("schema") != "astock_seg_meta_v2":
+                tmp.unlink(missing_ok=True)
+                _log(root, "[需全量] 100%段基础库还是旧 schema，跳过本次 v2 增量；"
+                           "请先替换 parquet_n3 基础库（约 3.7GB）")
+                return 0
         for f in pm.get("files") or []:
             data = zf.read(f["path"])
             if len(data) != int(f.get("bytes", -1)):
