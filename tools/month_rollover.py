@@ -150,6 +150,8 @@ def report_to_scheduler(month: str, run_id: str, started: datetime,
                      "last_attempt_bjt": started.isoformat(timespec="seconds")})
     plan.setdefault("scheduler_build", "T1-sched-2026.10.23-postmonth")
     SCHED_PLAN.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    note = (f"{month} 由 month_rollover 全链完成" + (f"；支线未过：{error}" if error else "")
+            if finished_ok else f"{month} 月转未完成：{error[:160]}")
     state = {"status": "SUCCESS" if finished_ok else "FAILED",
              "stage": "done" if finished_ok else "rollover",
              "run_id": run_id, "trigger": "rollover", "mode": "full_chain",
@@ -158,8 +160,7 @@ def report_to_scheduler(month: str, run_id: str, started: datetime,
              "finished_at_bjt": at, "updated_at_bjt": at,
              "stages": [{"name": n, "status": "OK"} for n in stage_names],
              "pid": None,
-             "note": (f"{month} 由 month_rollover 全链完成"
-                      + (f"；支线未过：{error}" if finished_ok and error else "")),
+             "note": note,
              "error": None if finished_ok else {"code": "ROLLOVER_FAILED",
                                                 "message": error[:200]}}
     SCHED_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -242,6 +243,42 @@ def due_month() -> tuple[str | None, dict]:
         return r["month_id"], ctx
     ctx["reason"] = "NO_FUTURE_MONTH"
     return None, ctx
+
+
+def prev_month(mid: str) -> str | None:
+    ids = sorted({r["month_id"] for r in read_cal()})
+    try:
+        i = ids.index(mid)
+    except ValueError:
+        return None
+    return ids[i - 1] if i else None
+
+
+def month_years(month: str) -> list[str]:
+    """这个月行情窗口跨到哪几个年份——跨年月（如大雪→小寒）两边都要解压。"""
+    row = next((r for r in read_cal() if r["month_id"] == month), None)
+    if not row:
+        return [month.split("-")[0]]
+    return [str(y) for y in range(int(row["start_at"][:4]), int(row["end_at"][:4]) + 1)]
+
+
+def unfinished_month() -> tuple[str | None, dict]:
+    """已 promote 但月包没出 ⇒ 先续跑那个月，别等到下一个流月。
+
+    只看 stamp：`post_promote.done` 在、`pack.done` 不在，就是「账入了、分发没跟上」。
+    没有这一条时 `due_month()` 只认引擎库最大月，会把这种半成品月直接判成「已完成」，
+    于是 xw / cap / v5 / pack 永远落下（2026-12-08 己亥就是撞在这上面）。
+    """
+    if not WORK.is_dir():
+        return None, {}
+    for p in sorted(WORK.iterdir(), reverse=True):
+        if not p.is_dir():
+            continue
+        if (p / "post_promote.done").is_file() and not (p / "pack.done").is_file():
+            return p.name, {"resume": True, "db_max": prev_month(p.name),
+                            "reason": "RESUME_UNFINISHED", "stage_done": sorted(
+                                q.stem.replace(".done", "") for q in p.glob("*.done"))}
+    return None, {}
 
 
 def stamp_dir(month: str) -> Path:
@@ -341,10 +378,14 @@ def plan_stages(month: str, base: Path, base_month: str) -> list[tuple[str, list
                             "--accept"]],
                   {"CAP_TIER_MIRROR": str(ROOT / "source_mirror/正式源/全A日K_合并版")}))
     stages.append(("v5", [
+        [sys.executable, str(ROOT / "scripts/unzip_year_csv.py"),
+         str(ROOT / f"source_mirror/正式源/全A日K_合并版/{y}.zip"),
+         str(ROOT / "source_input/v5_year_csv")] for y in month_years(month)] + [
         [V5PY, str(ROOT / "v5_lowpoint_ui_isolated/tools/extend_slice_month.py"),
          "--month", month, "--validate", base_month],
         [V5PY, str(ROOT / "v5_lowpoint_ui_isolated/tools/extend_slice_apply.py"),
-         "--month", month]], {}))
+         "--month", month]],
+        {"V5_YEAR_CSV_DIR": str(ROOT / "source_input/v5_year_csv")}))
     stages.append(("pack", [[V5PY, str(ROOT / "scripts/build_month_pack.py"),
                              "--month", month, "--base-dir", str(base)]], {}))
     # ETF 是独立支线，排在 A股整条链之后：它的读层验收仍按 2026-11-06 那次一次性补齐的
@@ -368,7 +409,9 @@ def main() -> int:
     args = ap.parse_args()
 
     def one_round(explicit: bool = False) -> int:
-        month, ctx = due_month()
+        month, ctx = unfinished_month()
+        if not month:
+            month, ctx = due_month()
         log(json.dumps(ctx, ensure_ascii=False))
         if not month:
             return 0
