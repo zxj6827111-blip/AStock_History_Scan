@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  const UI_VERSION = "UI v1.9.5 · 2026-12-07";
+  const UI_VERSION = "UI v1.9.6 · 2026-12-08";
   const LAST_STOCK_KEY = "bazi_last_stock";
   const CROSS_CACHE_KEY = "bazi_cross_status_v1";
   const CROSS_TTL_MS = 45000;

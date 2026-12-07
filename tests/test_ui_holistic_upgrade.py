@@ -43,7 +43,7 @@ class TestUiHolisticContract(unittest.TestCase):
         # 个股档案按钮不拼接标的名称/指数后缀，统一展示相同版本号徽章
         self.assertNotIn("data-nav-stock-label", js)
         self.assertNotIn("rv-nav-mode-tag", js)
-        self.assertIn("UI v1.9.5 · 2026-12-07", js)
+        self.assertIn("UI v1.9.6 · 2026-12-08", js)
         self.assertIn("stopImmediatePropagation()", js)
 
     def test_index_today_remains_hidden_and_nav_grouped(self):
@@ -51,7 +51,7 @@ class TestUiHolisticContract(unittest.TestCase):
         self.assertRegex(html, r'id="open-today"[^>]*class="[^"]*\bhidden\b')
         self.assertNotIn("back-stock-cur", html)
         self.assertNotIn('id="return-board-bar"', html)
-        self.assertIn("UI v1.9.5 · 2026-12-07", html)
+        self.assertIn("UI v1.9.6 · 2026-12-08", html)
         self.assertIn("nav_shell.js", html)
         self.assertIn("seg-status-pills", html)
         self.assertIn("seg-export-btn", html)
