@@ -4009,7 +4009,12 @@ def _live_window_table(layer, month_id, start_at, end_at, zq_at=None):
     live_mid = str(meta.get("month_id") or "")
     asof = str(meta.get("latest_trade_date") or "")
     if live_mid != month_id:
-        return None, meta, f"日更切片停在 {live_mid or '—'}，还没更新到 {month_id}"
+        # 交节当天新月还没有首根日K（首交易日未到）：切片合法地停在上月，
+        # 各窗按 waiting 呈现；落后超过一周才算真的 stale
+        d0, _d_end = _anchor_dates(start_at, end_at)
+        if not (asof and asof < d0.isoformat()
+                and (d0 - datetime.fromisoformat(asof).date()).days <= 7):
+            return None, meta, f"日更切片停在 {live_mid or '—'}，还没更新到 {month_id}"
     if not asof:
         return None, meta, "日更切片没有最新交易日"
     if layer == "half" and not zq_at:
@@ -4338,14 +4343,22 @@ def _live_snapshot(identity, pillar, rule_day_from, rule_day_to, cur, month_id, 
         lc.row_factory = sqlite3.Row
         try:
             meta = {r["k"]: r["v"] for r in lc.execute("SELECT k, v FROM meta")}
-            if str(meta.get("month_id") or "") != cur["month_id"]:
-                return {"status": "live_not_ready",
-                        "reason": f"当月层还停在 {meta.get('month_id') or '—'}，尚未更新到本月"}
             asof = str(meta.get("latest_trade_date") or "")
-            if not asof:
-                return {"status": "live_not_ready", "reason": "当月层没有最新交易日"}
             ws, we = bounds if bounds else _win_bounds(
                 cur["start_at"], cur["end_at"], rule_day_from, rule_day_to)
+            if str(meta.get("month_id") or "") != cur["month_id"]:
+                # 交节当天新月还没有首根日K（首交易日未到）：切片合法地停在上月，
+                # 按 waiting 呈现；落后超过一周才算真的未更新
+                if asof and asof < ws.isoformat() and \
+                        (ws - datetime.fromisoformat(asof).date()).days <= 7:
+                    return {"status": "waiting", "start": ws.isoformat(),
+                            "end": we.isoformat(), "asof": asof,
+                            "month_id": cur["month_id"],
+                            "days_to_start": (ws - datetime.fromisoformat(asof).date()).days}
+                return {"status": "live_not_ready",
+                        "reason": f"当月层还停在 {meta.get('month_id') or '—'}，尚未更新到本月"}
+            if not asof:
+                return {"status": "live_not_ready", "reason": "当月层没有最新交易日"}
             out = {"start": ws.isoformat(), "end": we.isoformat(), "asof": asof,
                    "month_id": meta.get("month_id"), "built_at_bjt": meta.get("built_at_bjt"),
                    "session": str(meta.get("session") or ""),
