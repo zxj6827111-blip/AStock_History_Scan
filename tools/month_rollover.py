@@ -30,9 +30,140 @@ MAIN_DB = ROOT / "bazi_month_relation_local_v1/database/bazi_month_relation_loca
 CAL = ROOT / "batches/20261016T174105-ff8959dd37/calendar_snapshot.csv"
 WORK = DEV / "work" / "rollover"
 PY311 = "/Users/zhangxingjin/.cache/stock-analyzer/quality-py311-20261012/bin/python3"
-NAS_PY = "/tmp/nasvenv/bin/python"
+#: 连 NAS 的阶段（源刷新 / ETF 源）需要 paramiko。/tmp 里的临时 venv 一重启就没，
+#: 那条链就是这么哑掉的，所以这里逐个探稳定解释器而不是写死一个临时路径。
+NAS_PY_CANDS = ("/opt/homebrew/bin/python3.14", "/opt/homebrew/bin/python3",
+                "/usr/local/bin/python3", "/usr/bin/python3")
 V5PY = str(ROOT / "v5_lowpoint_ui_isolated/.venv/bin/python")
 BJT = timezone(timedelta(hours=8))
+#: 与 8737 内置月度调度器同一把锁：同一时刻只许一条月度链在跑。
+SCHED_LOCK = DEV / "work" / "update.lock"
+SCHED_PLAN = DEV / "work" / "update_plan.json"
+SCHED_STATE = DEV / "work" / "update_state.json"
+#: 支线阶段：失败只登记、不阻断整月入账，也不写 stamp（下次仍会重试）。
+SOFT_STAGES = ("etf_source",)
+_nas_py = ""
+
+
+def nas_python() -> str:
+    global _nas_py
+    if _nas_py:
+        return _nas_py
+    for c in NAS_PY_CANDS:
+        if not os.path.exists(c):
+            continue
+        try:
+            if subprocess.run([c, "-c", "import paramiko"],
+                              capture_output=True, timeout=20).returncode == 0:
+                _nas_py = c
+                return c
+        except (OSError, subprocess.SubprocessError):
+            continue
+    _nas_py = sys.executable
+    return _nas_py
+
+
+def now_iso() -> str:
+    return now_bjt().isoformat(timespec="seconds")
+
+
+def new_run_id() -> str:
+    return "MU-" + now_bjt().strftime("%Y%m%dT%H%M%S")
+
+
+def proc_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (TypeError, ValueError, ProcessLookupError, OSError):
+        return False
+    return True
+
+
+def sched_lock(run_id: str) -> bool:
+    """原子创建 `work/update.lock`（与调度器同规格：MU-YYYYMMDDTHHMMSS + pid）。
+
+    持锁期间调度器 tick 判 LOCK_HELD 直接跳过，不吃本月自动重试额度；
+    锁里的进程已死 ⇒ 照调度器的规矩**改名保留**（绝不删除）后重试一次。
+    """
+    SCHED_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in (1, 2):
+        try:
+            fd = os.open(str(SCHED_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                cur = json.loads(SCHED_LOCK.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cur = {}
+            if attempt == 2 or proc_alive(cur.get("pid")):
+                log(f"本轮不跑：月度链锁被占（pid={cur.get('pid')} "
+                    f"run_id={cur.get('run_id')} kind={cur.get('kind')}）")
+                return False
+            stale = SCHED_LOCK.with_name(
+                f"update.lock.stale.{cur.get('run_id') or 'unknown'}")
+            try:
+                SCHED_LOCK.rename(stale)
+                log(f"陈旧锁已改名保留 {stale.name}（原 pid={cur.get('pid')} 已死，未删除）")
+            except OSError as exc:
+                log(f"陈旧锁改名失败（{type(exc).__name__}），本轮不跑")
+                return False
+            continue
+        payload = {"pid": os.getpid(), "port": None, "run_id": run_id,
+                   "acquired_at_bjt": now_iso(), "kind": "rollover",
+                   "scheduler_build": "T1-rollover-fullchain"}
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        return True
+    return False
+
+
+def sched_release(run_id: str) -> None:
+    """只放自己那一把（run_id 对不上就什么都不动），与调度器同口径。"""
+    try:
+        cur = json.loads(SCHED_LOCK.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if cur.get("run_id") == run_id:
+        try:
+            SCHED_LOCK.unlink()
+        except OSError:
+            pass
+
+
+def report_to_scheduler(month: str, run_id: str, started: datetime,
+                        finished_ok: bool, stage_names: list[str],
+                        error: str = "") -> None:
+    """把整链结果写回 8737 的状态面。
+
+    首页横幅读的是 `plan.succeeded_bjt` 与 `state.status`：不写它们，月转做完了
+    页面还会一直显示上一轮的 FAILED——判据必须绑产物真实状态。
+    """
+    at = now_iso()
+    plan = {}
+    try:
+        plan = json.loads(SCHED_PLAN.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        plan = {}
+    if finished_ok:
+        plan.update({"month_id": month, "succeeded_bjt": at, "last_status": "SUCCESS"})
+    else:
+        plan.update({"month_id": month, "last_status": "EXITED_FAILED",
+                     "last_attempt_bjt": started.isoformat(timespec="seconds")})
+    plan.setdefault("scheduler_build", "T1-sched-2026.10.23-postmonth")
+    SCHED_PLAN.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    state = {"status": "SUCCESS" if finished_ok else "FAILED",
+             "stage": "done" if finished_ok else "rollover",
+             "run_id": run_id, "trigger": "rollover", "mode": "full_chain",
+             "post_month": True, "target_month": month, "pending_month": month,
+             "started_at_bjt": started.isoformat(timespec="seconds"),
+             "finished_at_bjt": at, "updated_at_bjt": at,
+             "stages": [{"name": n, "status": "OK"} for n in stage_names],
+             "pid": None,
+             "note": (f"{month} 由 month_rollover 全链完成"
+                      + (f"；支线未过：{error}" if finished_ok and error else "")),
+             "error": None if finished_ok else {"code": "ROLLOVER_FAILED",
+                                                "message": error[:200]}}
+    SCHED_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+
 
 
 def now_bjt() -> datetime:
@@ -189,16 +320,12 @@ def plan_stages(month: str, base: Path, base_month: str) -> list[tuple[str, list
     d = DEV
     xw = ROOT / "allstock_xun_week_v1"
     stages = []
-    stages.append(("source", [[NAS_PY, str(ROOT / "scripts/fetch_nas_source.py"), "--from-remote-list"]], {}))
+    stages.append(("source", [[nas_python(), str(ROOT / "scripts/fetch_nas_source.py"),
+                               "--from-remote-list"]], {}))
     nas_old = stamp_dir(month) / "nas_source.pre_rollover.duckdb"
     stages.append(("nas_source", [
         ["mv", str(ROOT / "source_input/nas_source.duckdb"), str(nas_old)],
         [PY311, str(ROOT / "scripts/build_source_input.py")]], {}))
-    stages.append(("etf_source", [
-        [NAS_PY, str(ROOT / "bazi_month_relation_etf_v1/catchup_20261106/scripts/01_fetch_source.py")],
-        [PY311, str(ROOT / "bazi_month_relation_etf_v1/catchup_20261106/scripts/02_build_read_layer.py")],
-        ["cp", str(ROOT / "bazi_month_relation_etf_v1/catchup_20261106/data/etf_source.duckdb"),
-         str(ROOT / "bazi_month_relation_etf_v1/data/etf_source.duckdb")]], {}))
     stages.append(("post_staging", [[PY311, str(d / "tools/post_month.py"), "--month", month,
                                      "--as-of", source_max_date() or "", "--mode", "staging"]], {}))
     stages.append(("post_promote", [[PY311, str(d / "tools/post_month.py"), "--month", month,
@@ -220,6 +347,14 @@ def plan_stages(month: str, base: Path, base_month: str) -> list[tuple[str, list
          "--month", month]], {}))
     stages.append(("pack", [[V5PY, str(ROOT / "scripts/build_month_pack.py"),
                              "--month", month, "--base-dir", str(base)]], {}))
+    # ETF 是独立支线，排在 A股整条链之后：它的读层验收仍按 2026-11-06 那次一次性补齐的
+    # 基线写死（NAS ETF 正式源版本戳停在 2026-10-19），每月复跑必然判 false，
+    # 不该把 A股入账一起卡住 ⇒ 列进 SOFT_STAGES：失败只登记、不写 stamp。
+    stages.append(("etf_source", [
+        [nas_python(), str(ROOT / "bazi_month_relation_etf_v1/catchup_20261106/scripts/01_fetch_source.py")],
+        [PY311, str(ROOT / "bazi_month_relation_etf_v1/catchup_20261106/scripts/02_build_read_layer.py")],
+        ["cp", str(ROOT / "bazi_month_relation_etf_v1/catchup_20261106/data/etf_source.duckdb"),
+         str(ROOT / "bazi_month_relation_etf_v1/data/etf_source.duckdb")]], {}))
     return stages
 
 
@@ -232,24 +367,48 @@ def main() -> int:
     ap.add_argument("--force", default=None)
     args = ap.parse_args()
 
-    def one_round() -> int:
+    def one_round(explicit: bool = False) -> int:
         month, ctx = due_month()
         log(json.dumps(ctx, ensure_ascii=False))
         if not month:
             return 0
-        base = snapshot_bases(month)
-        stages = plan_stages(month, base, ctx["db_max"])
-        rs = ROOT / "exports/month_pkgs" / f"rescale_{month}.csv"
-        if not rs.is_file():
-            log(f"WARN 缺少锚点缩放表 {rs.name}；月包将不含历史前复权缩放（仅影响有分红/送转的票）")
         if args.dry_run or not args.execute:
-            for name, cmds, env in stages:
+            # 只读预览：不建 base 快照、不占锁、不落任何 stamp（base 路径只算不 mkdir）
+            for name, _cmds, _env in plan_stages(month, WORK / month / "base", ctx["db_max"]):
                 log(("SKIP " if done(month, name) else "TODO ") + name)
             return 0
-        for name, cmds, env in stages:
-            run(month, name, cmds, env, args.force)
-        log(f"月转完成：{month}")
-        return 0
+        run_id = new_run_id()
+        if not sched_lock(run_id):
+            if explicit:
+                raise SystemExit("月度链锁被占：另一条月度链正在跑（work/update.lock），不并发")
+            return 0
+        started = now_bjt()
+        ran: list[str] = []
+        soft: list[str] = []
+        try:
+            base = snapshot_bases(month)
+            rs = ROOT / "exports/month_pkgs" / f"rescale_{month}.csv"
+            if not rs.is_file():
+                log(f"WARN 缺少锚点缩放表 {rs.name}；月包将不含历史前复权缩放（仅影响有分红/送转的票）")
+            for name, cmds, env in plan_stages(month, base, ctx["db_max"]):
+                try:
+                    run(month, name, cmds, env, args.force)
+                except SystemExit as exc:
+                    if name not in SOFT_STAGES:
+                        raise
+                    soft.append(name)
+                    log(f"WARN 支线 {name} 未过（不阻断 A股入账）：{exc}")
+                    continue
+                ran.append(name)
+            log(f"月转完成：{month}" + (f"（支线未过：{'、'.join(soft)}）" if soft else ""))
+            report_to_scheduler(month, run_id, started, True, ran,
+                                error="、".join(soft))
+            return 0
+        except BaseException as exc:
+            report_to_scheduler(month, run_id, started, False, ran, str(exc))
+            raise
+        finally:
+            sched_release(run_id)
 
     if args.status or args.dry_run:
         return one_round()
@@ -266,7 +425,7 @@ def main() -> int:
                 time.sleep(1800)
             else:
                 time.sleep(600)
-    return one_round()
+    return one_round(explicit=True)
 
 
 if __name__ == "__main__":
