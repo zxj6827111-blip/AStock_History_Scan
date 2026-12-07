@@ -265,16 +265,18 @@ def month_years(month: str) -> list[str]:
 def unfinished_month() -> tuple[str | None, dict]:
     """已 promote 但月包没出 ⇒ 先续跑那个月，别等到下一个流月。
 
-    只看 stamp：`post_promote.done` 在、`pack.done` 不在，就是「账入了、分发没跟上」。
-    没有这一条时 `due_month()` 只认引擎库最大月，会把这种半成品月直接判成「已完成」，
-    于是 xw / cap / v5 / pack 永远落下（2026-12-08 己亥就是撞在这上面）。
+    只看 stamp：`post_promote.done` 在、`pack.done`/`seg.done` 缺任何一个，就是
+    「账入了、分发没跟上」。没有这一条时 `due_month()` 只认引擎库最大月，会把这种
+    半成品月直接判成「已完成」，于是 xw / cap / v5 / pack 永远落下（2026-12-08 己亥
+    就是撞在这上面）。
     """
     if not WORK.is_dir():
         return None, {}
     for p in sorted(WORK.iterdir(), reverse=True):
         if not p.is_dir():
             continue
-        if (p / "post_promote.done").is_file() and not (p / "pack.done").is_file():
+        if (p / "post_promote.done").is_file() and not all(
+                (p / f"{st}.done").is_file() for st in ("pack", "seg")):
             return p.name, {"resume": True, "db_max": prev_month(p.name),
                             "reason": "RESUME_UNFINISHED", "stage_done": sorted(
                                 q.stem.replace(".done", "") for q in p.glob("*.done"))}
@@ -388,6 +390,12 @@ def plan_stages(month: str, base: Path, base_month: str) -> list[tuple[str, list
         {"V5_YEAR_CSV_DIR": str(ROOT / "source_input/v5_year_csv")}))
     stages.append(("pack", [[V5PY, str(ROOT / "scripts/build_month_pack.py"),
                              "--month", month, "--base-dir", str(base)]], {}))
+    # 段库排在月包之后：段库没出来不该把主月包卡住（客户机主库照常入账），
+    # 但 stamp 会缺 seg.done ⇒ 下一轮自动续跑（见 unfinished_month）。
+    s08 = str(d / "tools/s08_append_month.py")
+    stages.append(("seg", [[PY311, s08, "--month", month, "--stage", st]
+                          for st in ("cal", "panel", "rows", "apply", "swap", "verify", "publish")] +
+                  [[PY311, str(ROOT / "scripts/build_seg_pack.py"), "--month", month]], {}))
     # ETF 是独立支线，排在 A股整条链之后：它的读层验收仍按 2026-11-06 那次一次性补齐的
     # 基线写死（NAS ETF 正式源版本戳停在 2026-10-19），每月复跑必然判 false，
     # 不该把 A股入账一起卡住 ⇒ 列进 SOFT_STAGES：失败只登记、不写 stamp。

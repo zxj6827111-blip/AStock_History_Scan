@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""把 2026-M09（戊戌）补进 100%段库；口径与 s04/s06/s07 完全一致。
+"""把一个节气月补进 100%段库；口径与 s04/s06/s07 完全一致。
 
-数据来源：data/live_60m.parquet（NAS 60 分钟线，2026-07-13..11-10）
-交易日历：data/market_sessions_ext.csv（冻结日历 + 2026-10-15..11-10）
+数据来源：data/live_60m.parquet（NAS 60 分钟线，本地保留约 80 日）
+交易日历：data/market_sessions_ext.csv（冻结日历 + 每月由 --stage cal 追加）
+月份→月柱一律取主库 calendar_months，脚本里不写死任何月份。
 
-用法：
-  python3 s08_append_month.py --stage panel   # 建 2026-M09 面板
-  python3 s08_append_month.py --stage rows    # 重算戊戌一柱（5 旧月 + M09）
-  python3 s08_append_month.py --stage apply   # 建新 parquet 目录 + 新 sqlite（不切换）
-  python3 s08_append_month.py --stage swap    # 原子换入（先停服务）
-  python3 s08_append_month.py --stage verify  # 独立抽检（对切换后的正式文件）
+用法（月转链按此顺序）：
+  python3 s08_append_month.py --month 2026-M10 --stage cal     # 补本月交易日（09:30 锚点规则）
+  python3 s08_append_month.py --month 2026-M10 --stage panel   # 建本月 60 分钟面板
+  python3 s08_append_month.py --month 2026-M10 --stage rows    # 重算该柱（含历史同柱）
+  python3 s08_append_month.py --month 2026-M10 --stage apply   # 建新 parquet 目录 + 新 sqlite（不切换）
+  python3 s08_append_month.py --month 2026-M10 --stage swap    # 原子换入（不用停服务）
+  python3 s08_append_month.py --month 2026-M10 --stage verify  # 独立抽检（对切换后的正式文件）
+  python3 s08_append_month.py --month 2026-M10 --stage publish # 出客户机用的柱级增量
 """
 from __future__ import annotations
 
@@ -27,7 +30,7 @@ import pandas as pd
 
 ROOT = "/Volumes/workSSD/software development/AStock_History_Scan"
 BASE = os.path.join(ROOT, "slot88_full_market_v1")
-WORK = os.path.join(BASE, "work/append_2026M09")
+WORK = ""          # 由 configure(month) 定为 work/append_<YYYYMM>
 FACTS60 = os.path.join(ROOT, "slot88_month_v1/work/facts60.duckdb")
 SESSIONS = os.path.join(BASE, "data/market_sessions_ext.csv")
 NAS_SRC = os.path.join(ROOT, "source_input/nas_source.duckdb")
@@ -35,16 +38,16 @@ LIVE60 = os.path.join(BASE, "data/live_60m.parquet")
 OUT_DB = os.path.join(BASE, "data/full_market_segments_n3.sqlite")
 PARQ = os.path.join(BASE, "data/parquet_n3")
 PARQ_NEW = os.path.join(BASE, "data/parquet_n3_new")
-PARQ_PREV = os.path.join(BASE, "data/parquet_n3.prev_20261110")
+PARQ_PREV = ""     # 由 configure(month) 定为 data/parquet_n3.prev_<YYYYMM>
 DB_NEW = os.path.join(BASE, "data/full_market_segments_n3.new.sqlite")
-DB_PREV = os.path.join(BASE, "data/full_market_segments_n3.prev_20261110.sqlite")
+DB_PREV = ""       # 由 configure(month) 定为 …prev_<YYYYMM>.sqlite
 DELTA_DIR = os.path.join(BASE, "data/seg_delta")
 SEG_META = os.path.join(BASE, "data/seg_meta.json")
 SEC_DB = os.path.join(ROOT, "bazi_month_relation_local_v1/database/"
                             "bazi_month_relation_local_v1.sqlite")
 
-MONTH = "2026-M09"
-PILLAR = "戊戌"
+MONTH = ""         # 由 configure(month) 填入
+PILLAR = ""        # 由 calendar_months 推出，不允许手写
 BJT = timezone(timedelta(hours=8))
 H_ORDER = {"10:30": 1, "11:30": 2, "14:00": 3, "15:00": 4}
 
@@ -66,6 +69,83 @@ COLS = ["code", "mkt", "pillar", "direction", "n_months", "n_seen", "n_valid", "
 
 def log(m: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
+
+
+def month_window(month: str):
+    """(月柱, start_at, end_at, start_date, end_date)，取自主库节气月历。"""
+    con = sqlite3.connect(f"file:{SEC_DB}?mode=ro", uri=True)
+    try:
+        r = con.execute("SELECT month_pillar, start_at, end_at "
+                        "FROM calendar_months WHERE month_id=?", (month,)).fetchone()
+    finally:
+        con.close()
+    if not r or not r[0] or not r[1] or not r[2]:
+        raise SystemExit(f"主库 calendar_months 里没有 {month}（月转链的入账阶段没跑过）")
+    pillar, start_at, end_at = r
+    return pillar, start_at, end_at, start_at[:10], end_at[:10]
+
+
+def configure(month: str) -> None:
+    global MONTH, PILLAR, WORK, PARQ_PREV, DB_PREV
+    MONTH, PILLAR = month, month_window(month)[0]
+    tag = month.replace("-", "")
+    WORK = os.path.join(BASE, f"work/append_{tag}")
+    PARQ_PREV = os.path.join(BASE, f"data/parquet_n3.prev_{tag}")
+    DB_PREV = os.path.join(BASE, f"data/full_market_segments_n3.prev_{tag}.sqlite")
+    os.makedirs(WORK, exist_ok=True)
+    log(f"目标月 {MONTH}（{PILLAR}）")
+
+
+def extra_months(month: str) -> str:
+    """库边界说明 = 原有追加月份 + 本月（去重排序），供页面标注「哪些月是追加进来的」。"""
+    try:
+        with open(SEG_META, encoding="utf-8") as fh:
+            raw = json.load(fh).get("library_extra_months", "")
+    except (OSError, ValueError):
+        raw = ""
+    if isinstance(raw, list):
+        prev = [str(x).strip() for x in raw]
+    else:
+        prev = [x.strip() for x in str(raw).split(",")]
+    return ",".join(sorted({*filter(None, prev), month}))
+
+
+def stage_cal() -> None:
+    """把本月交易日按 09:30 锚点规则补进段库交易日历（幂等，可重复跑）。"""
+    _, start_at, end_at, d0, d1 = month_window(MONTH)
+    con = duckdb.connect()
+    try:
+        con.execute(f"ATTACH '{NAS_SRC}' AS nas (READ_ONLY)")
+        span = con.execute("SELECT DISTINCT cast(date AS VARCHAR) d FROM nas.factors "
+                           "WHERE cast(date AS VARCHAR) BETWEEN ? AND ? ORDER BY 1", [d0, d1]).df().d.tolist()
+    finally:
+        con.close()
+    lo, hi = datetime.fromisoformat(start_at), datetime.fromisoformat(end_at)
+    days = [d for d in span if lo < datetime.fromisoformat(f"{d}T09:30:00+08:00") <= hi]
+    if not days:
+        raise SystemExit(f"BLOCKED：日线源里 {MONTH}（{d0}..{d1}）一个交易日都没有")
+    # 逐行文本改写：其余月份的行必须一字节不动（这文件是 CRLF）。
+    with open(SESSIONS, "rb") as fh:
+        raw = fh.read()
+    nl = b"\r\n" if b"\r\n" in raw[:400] else b"\n"
+    lines = raw.decode("utf-8").splitlines()
+    head, body = lines[0], [ln for ln in lines[1:] if ln.strip()]
+    keep = [ln for ln in body if ln.split(",")[1] != MONTH]
+    have = {ln.split(",")[0] for ln in body if ln.split(",")[1] == MONTH}
+    if have == set(days):
+        log(f"日历已覆盖 {MONTH}：{len(days)} 个交易日 {days[0]}→{days[-1]}")
+        return
+    if have - set(days):
+        raise SystemExit(f"BLOCKED：日历里 {MONTH} 有日线源不存在的交易日 "
+                         f"{sorted(have - set(days))[:5]}（先查 nas_source 是否被回退）")
+    seq = max(int(ln.split(",")[3]) for ln in keep)
+    add = [f"{d},{MONTH},{i},{seq + i}" for i, d in enumerate(days, 1)]
+    tmp = SESSIONS + ".tmp"
+    with open(tmp, "wb") as fh:
+        for ln in [head] + sorted(keep + add, key=lambda x: x.split(",")[0]):
+            fh.write(ln.encode("utf-8") + nl)
+    os.replace(tmp, SESSIONS)
+    log(f"日历已补 {MONTH}（{PILLAR}）：{len(days)} 个交易日 {days[0]}→{days[-1]}")
 
 
 def load_sessions() -> pd.DataFrame:
@@ -311,9 +391,13 @@ def stage_rows() -> None:
 
 
 def stage_apply() -> None:
-    """建新 parquet 目录与新 sqlite；不切换。"""
+    """建新 parquet 目录与新 sqlite；不切换。可重复执行：没走完就整个重建。"""
+    if os.path.isfile(os.path.join(WORK, "apply_meta.json")):
+        log("apply 已走过（apply_meta.json 在）；要重建先删它和 parquet_n3_new")
+        return
     if os.path.exists(PARQ_NEW):
-        raise SystemExit(f"{PARQ_NEW} 已存在，先人工确认")
+        log(f"清掉上次中断留下的 {os.path.basename(PARQ_NEW)}")
+        shutil.rmtree(PARQ_NEW)
     new = pd.read_parquet(os.path.join(WORK, f"new_rows_{PILLAR}.parquet"))
     duck = duckdb.connect()
     duck.execute(f"ATTACH '{FACTS60}' AS f60 (READ_ONLY)")
@@ -354,11 +438,21 @@ def stage_apply() -> None:
         [PILLAR]).fetchall())
     if other_before != other_after:
         raise SystemExit(f"其余柱行数变了：{other_before} vs {other_after}")
-    log(f"新 parquet 行数 {after:,}（旧 {before:,}；新写入 {total_added:,}）；其余 58 柱完全一致")
+    log(f"新 parquet 行数 {after:,}（旧 {before:,}；新写入 {total_added:,}）；其余 {len(other_before)} 柱完全一致")
 
-    log(f"复制 SQLite → {DB_NEW}")
-    shutil.copy2(OUT_DB, DB_NEW)
+    wal = OUT_DB + "-wal"
+    if os.path.exists(wal) and os.path.getsize(wal):
+        raise SystemExit(f"BLOCKED：段库还有 {os.path.getsize(wal):,} 字节 WAL 未落盘，"
+                         "直接复制会丢内容；先确认没有进程在写")
+    log("复制 SQLite → " + DB_NEW)
+    if os.path.exists(DB_NEW):
+        os.unlink(DB_NEW)
     con_db = sqlite3.connect(DB_NEW)
+    src_db = sqlite3.connect(f"file:{OUT_DB}?mode=ro", uri=True)
+    try:
+        src_db.backup(con_db)   # 逐页复制，比 shutil 拷贝更能保证副本自洽
+    finally:
+        src_db.close()
     con_db.execute("PRAGMA synchronous=OFF")
     cur = con_db.cursor()
     cur.execute("BEGIN")
@@ -380,7 +474,7 @@ def stage_apply() -> None:
     stats["n_identities"] = len(idents)
     stats["created_bjt"] = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     stats["library_last_month"] = MONTH
-    stats["library_extra_months"] = "2026-M06,2026-M07,2026-M08,2026-M09"
+    stats["library_extra_months"] = extra_months(MONTH)
     stats["schema"] = "astock_seg_meta_v2"
     stats["source"] = f"{FACTS60} + {MONTH} panel (live_60m)"
     cur.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
@@ -400,9 +494,18 @@ def stage_apply() -> None:
 
 
 def stage_swap() -> None:
+    if not (os.path.exists(PARQ_NEW) and os.path.exists(DB_NEW)):
+        con = sqlite3.connect(f"file:{OUT_DB}?mode=ro", uri=True)
+        hit = con.execute("SELECT 1 FROM segments WHERE pillar=? LIMIT 1", (PILLAR,)).fetchone()
+        con.close()
+        if hit:
+            log(f"正式段库里已有 {PILLAR}，视为已换库，跳过")
+            return
+        raise SystemExit("BLOCKED：apply 产物不在（parquet_n3_new / *.new.sqlite），先跑 --stage apply")
+    # 页面按请求打开段库（无常驻句柄），两次改名之间只有毫秒窗口，不用停服务。
     for p in (PARQ_PREV, DB_PREV):
         if os.path.exists(p):
-            raise SystemExit(f"{p} 已存在，先人工确认")
+            raise SystemExit(f"{p} 已存在，先人工确认（本月已换过库？）")
     os.rename(PARQ, PARQ_PREV)
     os.rename(PARQ_NEW, PARQ)
     os.rename(OUT_DB, DB_PREV)
@@ -440,7 +543,7 @@ def stage_publish() -> None:
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(man, f, ensure_ascii=False, indent=2, sort_keys=True)
 
-    con = sqlite3.connect(OUT_DB)
+    con = sqlite3.connect(f"file:{OUT_DB}?mode=ro", uri=True)
     try:
         meta = dict(con.execute("SELECT key,value FROM meta").fetchall())
     finally:
@@ -604,7 +707,7 @@ def stage_verify() -> None:
     tot = con.execute(f"SELECT count(*) FROM read_parquet('{PARQ}/*.parquet')").fetchone()[0]
     pics = dict(con.execute(f"SELECT pillar, count(*) FROM read_parquet('{PARQ}/*.parquet') "
                             f"GROUP BY 1").fetchall())
-    log(f"切换后 parquet 总行 {tot:,}；戊戌 {pics.get(PILLAR, 0):,}；柱数 {len(pics)}")
+    log(f"切换后 parquet 总行 {tot:,}；{PILLAR} {pics.get(PILLAR, 0):,}；柱数 {len(pics)}")
     report = {"month_id": MONTH, "pillar": PILLAR, "with_m09": int(len(with_m09)),
               "sample_ok": ok, "sample_bad": bad, "sample_skip": skip,
               "old_prefix_changed": changed, "old_prefix_unmatched": unmatched,
@@ -661,10 +764,12 @@ def stage_sqlite() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--month", required=True, help="YYYY-Mxx，柱名由主库 calendar_months 推出")
     ap.add_argument("--stage", required=True,
-                    choices=["panel", "rows", "apply", "swap", "publish", "verify", "sqlite"])
+                    choices=["cal", "panel", "rows", "apply", "swap", "publish", "verify", "sqlite"])
     a = ap.parse_args()
-    {"panel": stage_panel, "rows": stage_rows, "apply": stage_apply,
+    configure(a.month)
+    {"cal": stage_cal, "panel": stage_panel, "rows": stage_rows, "apply": stage_apply,
      "swap": stage_swap, "publish": stage_publish, "verify": stage_verify,
      "sqlite": stage_sqlite}[a.stage]()
     return 0
