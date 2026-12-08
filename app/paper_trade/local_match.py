@@ -78,6 +78,55 @@ class Prices:
         return float(prev[2]) if prev else None
 
 
+def slice_market_info(db_path=None) -> dict:
+    """读取行情切片的文件签名与 meta 行情截止时间，供客户机检测更新与重估。"""
+    path = Path(db_path or config.slice_db_path())
+    if not path.is_file():
+        return {}
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    meta: dict[str, str] = {}
+    con = None
+    try:
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        con.execute("PRAGMA query_only=ON")
+        rows = con.execute("SELECT k, v FROM meta").fetchall()
+        meta = {str(k): str(v) for k, v in rows}
+    except sqlite3.Error:
+        meta = {}
+    finally:
+        if con is not None:
+            con.close()
+    latest_trade_date = str(meta.get("latest_trade_date") or "").strip()[:10]
+    session = str(meta.get("session") or "").strip().upper()
+    asof_time = str(meta.get("asof_time") or "").strip()
+    built_at_bjt = str(meta.get("built_at_bjt") or "").strip()
+    is_eod = bool(latest_trade_date and (session == "PM" or asof_time == "15:00"))
+    if latest_trade_date and session == "PM":
+        market_as_of = f"{latest_trade_date} 15:00"
+    elif latest_trade_date and asof_time:
+        market_as_of = f"{latest_trade_date} {asof_time}"
+    elif latest_trade_date and session == "AM":
+        market_as_of = f"{latest_trade_date} 11:30"
+    elif built_at_bjt:
+        market_as_of = built_at_bjt
+    else:
+        market_as_of = None
+    return {
+        "path": str(path),
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "latest_trade_date": latest_trade_date,
+        "session": session,
+        "asof_time": asof_time,
+        "built_at_bjt": built_at_bjt,
+        "market_as_of": market_as_of,
+        "is_eod": is_eod,
+    }
+
+
 def prepare_prices(con, extra_codes=()) -> Prices:
     codes = [h["code"] for h in store.holdings_list(con)]
     codes += [c for c in extra_codes if c]

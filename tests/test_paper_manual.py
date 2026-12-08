@@ -163,16 +163,88 @@ class TestManualBuy(ManualTestBase):
         finally:
             con.close()
 
-    def test_already_held_rejected(self):
+    def test_add_to_existing_profitable_holding(self):
+        # 昨日以 8.00 买入 1000 股，今日涨至 10.50（已盈利），继续加仓 1000 股
         con = store.connect()
         try:
             with con:
-                store.holding_set(con, "000001.SZ", "平安银行", 100, 10.0)
+                store.holding_set(con, "000001.SZ", "平安银行", 1000, 8.0)
+                store.position_meta_open(
+                    con, "000001.SZ", "manual", "2026-M10", PREV,
+                    entry_ref=8.0, stop=7.6, target=8.24, stop_pct=-5, target_pct=3)
         finally:
             con.close()
-        with self.assertRaises(manual.ManualError) as ctx:
-            manual.preview(self._buy_payload())
-        self.assertEqual(ctx.exception.code, "ALREADY_HELD")
+        base = self._buy_payload(reason="")
+        base.pop("amount")
+        base["qty"] = 1000
+        prev, out = self._execute(base)
+        self.assertTrue(prev["is_add"])
+        self.assertEqual(prev["holding_qty"], 1000)
+        self.assertEqual(prev["holding_qty_after"], 2000)
+        self.assertEqual(prev["avg_cost_before"], 8.0)
+        self.assertEqual(prev["avg_cost_after"], 9.25)
+        self.assertEqual(prev["sellable_qty"], 1000)
+        # 止损/目标锚定在加仓成交价 10.50（不会低于现价导致盘后误卖）
+        self.assertEqual(prev["stop"], 9.97)
+        self.assertEqual(prev["target"], 10.81)
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["is_add"])
+        con = store.connect()
+        try:
+            h = store.holding_get(con, "000001.SZ")
+            self.assertEqual(h["qty"], 2000)
+            self.assertAlmostEqual(h["avg_cost"], 9.25, places=4)
+            # 保留原 entry_date 且不产生重复 position_meta 行
+            metas = con.execute(
+                "SELECT * FROM position_meta WHERE code='000001.SZ' AND status='open'"
+            ).fetchall()
+            self.assertEqual(len(metas), 1)
+            self.assertEqual(metas[0]["entry_date"], PREV)
+            self.assertEqual((metas[0]["stop"], metas[0]["target"]), (9.97, 10.81))
+            tr = con.execute("SELECT * FROM trades WHERE source='manual'").fetchone()
+            self.assertEqual(tr["reason"], "人工加仓")
+            # T+1：老仓 1000 股仍可卖，今日新增 1000 股锁定
+            self.assertEqual(store.bought_today(con, "000001.SZ", TODAY), 1000)
+        finally:
+            con.close()
+
+        # 再次加仓且 stop_pct/target_pct 留空（None）时沿用原止损/目标
+        base2 = self._buy_payload(stop_pct=None, target_pct=None)
+        base2.pop("amount")
+        base2["qty"] = 500
+        prev2, out2 = self._execute(base2)
+        self.assertEqual((prev2["stop"], prev2["target"]), (9.97, 10.81))
+        self.assertTrue(out2["ok"])
+
+    def test_buy_non_universe_stock_and_6digit_code_and_missing_month_rules(self):
+        # 1) 切片里有 600583（不在最新报告池 rows 中），允许直接用纯 6 位代码买入
+        con = sqlite3.connect(self.slice)
+        con.executemany("INSERT INTO bars VALUES (?,?,?,?,?,?,?)", [
+            ("600583", PREV, 6.4, 6.6, 6.3, 6.5, 1e6),
+            ("600583", TODAY, 6.5, 6.8, 6.45, 6.7, 1e6),
+        ])
+        con.commit()
+        con.close()
+        rep_new_month = {
+            **report_fixture(),
+            "month_id": "2026-M99",
+            "current_segment": {"id": "S1", "start": TODAY, "end": TODAY, "action": "早买段"},
+        }
+        with mock.patch("paper_trade.manual.latest_report", return_value=rep_new_month):
+            base = {"side": "buy", "code": "600583", "qty": 200, "reason": "池外自选"}
+            prev, out = self._execute(base)
+        self.assertEqual(prev["code"], "600583.SH")
+        self.assertFalse(prev["in_universe"])
+        self.assertFalse(prev["override_required"])
+        self.assertTrue(any("不在最新生存者报告池" in w for w in prev["warnings"]))
+        self.assertTrue(any("默认段位口径" in w for w in prev["warnings"]))
+        self.assertTrue(out["ok"])
+        # 2) 缺月规则文件且处于 S4 时仍强制要求 OVERRIDE_REQUIRED
+        rep_s4_missing = {**report_fixture(), "month_id": "2026-M99"}
+        with mock.patch("paper_trade.manual.latest_report", return_value=rep_s4_missing):
+            with self.assertRaises(manual.ManualError) as ctx:
+                manual.preview({"side": "buy", "code": "000001.SZ", "qty": 100})
+        self.assertEqual(ctx.exception.code, "OVERRIDE_REQUIRED")
 
     def test_reason_and_override_note_optional(self):
         base = self._buy_payload(reason="", override={"ack": True, "note": ""})
@@ -335,6 +407,36 @@ class TestManualSell(ManualTestBase):
         with self.assertRaises(manual.ManualError) as ctx:
             manual.preview(self._sell_payload(price=10.2))
         self.assertEqual(ctx.exception.code, "INVALID_PARAM")
+
+    def test_quote_trading_hours_naive_bjt_and_stale_guard(self):
+        from datetime import datetime
+        con = store.connect()
+        try:
+            with con:
+                store.save_sync(con, kind="slot", ok=1, cash=1_000_000.0,
+                                total=1_000_000.0, market_value=0.0,
+                                positions=[], market_as_of=f"{TODAY} 10:00")
+            # 10:30 盘中面对无时区的 "YYYY-MM-DD 10:00" 不得因 TypeError 误判 QUOTE_STALE
+            fake_1030 = datetime.fromisoformat(f"{TODAY}T10:30:00+08:00")
+            with mock.patch("paper_trade.config.now_bjt", return_value=fake_1030):
+                q = manual._quote(con, "000001.SZ")
+            self.assertEqual(q["price"], 10.5)
+            self.assertEqual(q["price_time"], f"{TODAY} 10:00")
+
+            # 行情时间早于 45 分钟前（且切片 built_at 同样陈旧）必须准确拦截 QUOTE_STALE
+            with con:
+                store.save_sync(con, kind="slot", ok=1, cash=1_000_000.0,
+                                total=1_000_000.0, market_value=0.0,
+                                positions=[], market_as_of=f"{TODAY} 09:30")
+            fake_1030_late = datetime.fromisoformat(f"{TODAY}T10:30:00+08:00")
+            with mock.patch("paper_trade.config.now_bjt", return_value=fake_1030_late):
+                with self.assertRaises(manual.ManualRejected) as ctx:
+                    manual._quote(con, "000001.SZ")
+            self.assertEqual(ctx.exception.code, "QUOTE_STALE")
+            self.assertEqual(ctx.exception.extra.get("reference_close"), 10.5)
+            self.assertTrue(ctx.exception.extra.get("can_use_custom_price"))
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

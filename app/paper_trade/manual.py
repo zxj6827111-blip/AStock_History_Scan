@@ -1,7 +1,8 @@
-"""页面人工建仓/清仓：独立于自动 plans 的例外交易通道。
+"""页面人工建仓/加仓/清仓：独立于自动 plans 的例外交易通道。
 
-- 只允许本机发布端、mode=live、execution_backend=local 且 manual_enabled=true；
+- 允许本机发布端或已启用客户机本机账本（mode=live、execution_backend=local、manual_enabled=true）；
 - 预览 → 二次确认 → 单事务写账，client_token 幂等、preview_token 防价格跳变；
+- 支持对已有持仓人工加仓（加权均价更新、保留原入场日、T+1 仅锁定当日新增股数）及全市场沪深 A 股人工建仓；
 - 人工可显式覆盖 S4/S5/S6 禁买，但 T+1/涨跌停/停牌/整手/资金等硬约束绝不绕过；
 - 所有成交/拒绝写 manual_orders，trades 标记 source=manual，不进入 plans。
 """
@@ -10,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from datetime import datetime
@@ -93,6 +96,11 @@ def _normalize_payload(payload: dict, *, for_execute: bool = False) -> dict:
     if side not in ("buy", "sell"):
         raise ManualError("side 只能是 buy/sell", "INVALID_PARAM")
     code = str(payload.get("code") or "").upper().strip()
+    if re.fullmatch(r"\d{6}", code):
+        if code.startswith(_SH_PREFIX):
+            code = f"{code}.SH"
+        elif code.startswith(_SZ_PREFIX):
+            code = f"{code}.SZ"
     m = _CODE_RE.match(code)
     if not m or not code.startswith(_SH_PREFIX + _SZ_PREFIX):
         raise ManualError("代码需为6位沪深A股代码，如 000001.SZ", "INVALID_CODE")
@@ -102,7 +110,7 @@ def _normalize_payload(payload: dict, *, for_execute: bool = False) -> dict:
         raise ManualError("代码与交易所不匹配", "INVALID_CODE")
     reason = _text(payload.get("reason"), "原因")
     out = {"side": side, "code": code,
-           "reason": reason or ("人工建仓" if side == "buy" else "人工减仓"),
+           "reason": reason,
            "amount_requested": None, "qty_requested": None, "custom_price": None}
     if side == "buy":
         if payload.get("all"):
@@ -242,15 +250,59 @@ def _request_hash(ticket: dict) -> str:
                           .encode("utf-8")).hexdigest()
 
 
+def _parse_bjt(value) -> datetime | None:
+    """把含或不含时区的时间串统一解析为北京时间；解析失败返回 None。"""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=config.BJT)
+    return dt
+
+
+def _lookup_security_name(code: str) -> str:
+    """从主库只读查询沪深 A 股名称（查不到时回退为空串）。"""
+    db_path = Path(os.environ.get(
+        "BAZI_ASHARE_DB",
+        str(config.OUTER_ROOT / "bazi_month_relation_local_v1/database/bazi_month_relation_local_v1.sqlite"),
+    ))
+    if not db_path.is_file():
+        return ""
+    con = None
+    try:
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        con.execute("PRAGMA query_only=ON")
+        row = con.execute(
+            "SELECT name FROM securities WHERE security_code=? LIMIT 1",
+            (code,),
+        ).fetchone()
+        return str(row[0] or "") if row else ""
+    except sqlite3.Error:
+        return ""
+    finally:
+        if con is not None:
+            con.close()
+
+
 def _quote(con, code: str, custom_price: float | None = None):
     now = config.now_bjt()
     today = now.strftime("%F")
     prices = local_match.Prices().load([code])
     px, prev, bar_date, why = local_match.fill_price_now(prices, code, today)
     sync = store.latest_sync(con)
-    market_as_of = (sync or {}).get("market_as_of")
+    slice_info = local_match.slice_market_info()
+    sync_as_of = (sync or {}).get("market_as_of")
+    slice_as_of = slice_info.get("market_as_of")
+    if slice_as_of and str(slice_as_of).startswith(today):
+        market_as_of = slice_as_of
+    else:
+        market_as_of = sync_as_of or slice_as_of
     hhmm = now.strftime("%H:%M")
-    in_hours = "09:30" <= hhmm <= "15:00"
+    in_hours = ("09:30" <= hhmm <= "11:30") or ("13:00" <= hhmm <= "15:00")
     if custom_price is not None:
         # 自定义价：以最近一根有效30分钟K线为参考，非交易时段也能定价成交。
         ref = prices.latest(code)
@@ -292,14 +344,26 @@ def _quote(con, code: str, custom_price: float | None = None):
     price_time = market_as_of if str(market_as_of or "").startswith(today) \
         else f"{today} 最新30分钟档"
     if in_hours:
-        try:
-            age = (now - datetime.fromisoformat(str(market_as_of))).total_seconds()
-        except (TypeError, ValueError):
-            age = None
-        if age is None or age > 45 * 60:
-            raise ManualRejected("行情超过45分钟未更新，禁止人工成交；"
-                                 "非交易时段可填写自定义成交价", "QUOTE_STALE",
-                                 price_time=price_time)
+        candidates = [_parse_bjt(market_as_of)]
+        if slice_info.get("latest_trade_date") == today:
+            candidates.append(_parse_bjt(slice_info.get("built_at_bjt")))
+        valid_dts = [dt for dt in candidates if dt is not None]
+        ref_dt = max(valid_dts) if valid_dts else None
+        age = (now - ref_dt).total_seconds() if ref_dt is not None else None
+        lunch_carry = (
+            "13:00" <= hhmm <= "13:45"
+            and (str(market_as_of or "").startswith(f"{today} 11:30")
+                 or slice_info.get("asof_time") == "11:30")
+        )
+        if not lunch_carry and (age is None or age > 45 * 60):
+            ref = prices.latest(code)
+            ref_close = round(float(ref[2]), 2) if ref is not None else None
+            raise ManualRejected("行情超过45分钟未更新，禁止按默认价成交；"
+                                 "可先点击右上角「日更」，或填写自定义成交价", "QUOTE_STALE",
+                                 price_time=price_time,
+                                 reference_close=ref_close,
+                                 reference_date=str(ref[0]) if ref is not None else None,
+                                 can_use_custom_price=ref_close is not None)
     return {"price": round(float(px), 2), "prev_close": prev,
             "bar_date": bar_date, "price_time": price_time,
             "price_source": "slice_30m_close",
@@ -367,13 +431,18 @@ def _build_ticket(con, payload: dict, *, for_execute=False) -> dict:
     cash = float(acct["cash"] or 0)
     if t["side"] == "buy":
         row = rows.get(t["code"])
-        if row is None:
-            raise ManualRejected("人工建仓仅允许最新报告池中的股票",
-                                 "NOT_IN_UNIVERSE")
-        name = str(row.get("name") or t["code"])
-        if store.holding_get(con, t["code"]) is not None:
-            raise ManualRejected("该代码已有持仓；v1不允许人工重复建仓",
-                                 "ALREADY_HELD")
+        existing = store.holding_get(con, t["code"])
+        old_qty = int(existing["qty"]) if existing and int(existing["qty"] or 0) > 0 else 0
+        old_avg = float(existing["avg_cost"] or 0.0) if old_qty > 0 else 0.0
+        is_add = old_qty > 0
+        name = str(
+            (row or {}).get("name")
+            or (existing or {}).get("name")
+            or _lookup_security_name(t["code"])
+            or t["code"]
+        )
+        if not t.get("reason"):
+            t["reason"] = "人工加仓" if is_add else "人工建仓"
         calc = _calc_buy(t.get("amount_requested"), t.get("qty_requested"),
                          px, cash, fees_cfg)
         t.update(calc)
@@ -383,14 +452,32 @@ def _build_ticket(con, payload: dict, *, for_execute=False) -> dict:
                 raise ManualRejected(
                     f"成交价 {px:.2f} 已达到涨停价 {up:.2f}，买不进", "LIMIT_UP",
                     price=px, limit_up=up)
+        add_qty = int(t["qty"])
+        new_qty = old_qty + add_qty
+        new_avg = round((old_avg * old_qty + px * add_qty) / new_qty, 4) if is_add else round(px, 4)
+        open_metas = [m for m in store.active_position_meta(con) if m["code"] == t["code"]] if is_add else []
+        old_meta = open_metas[0] if open_metas else {}
         stop, target = _levels(px, t["stop_pct"], t["target_pct"])
+        if is_add:
+            if t["stop_pct"] is None and old_meta.get("stop") is not None:
+                stop = old_meta.get("stop")
+            if t["target_pct"] is None and old_meta.get("target") is not None:
+                target = old_meta.get("target")
         t.update({"name": name, "stop": stop, "target": target,
-                  "sellable_qty": 0, "cash_before": round(cash, 2)})
+                  "sellable_qty": max(0, old_qty - store.bought_today(con, t["code"], q["bar_date"])) if is_add else 0,
+                  "holding_qty": old_qty, "holding_qty_after": new_qty,
+                  "avg_cost_before": round(old_avg, 4) if is_add else None,
+                  "avg_cost_after": new_avg, "is_add": is_add,
+                  "in_universe": row is not None,
+                  "cash_before": round(cash, 2)})
+        rules_fallback = False
         try:
             rules = signals.load_month_rules(month_id, config.month_rules_dir())
-        except (signals.SignalError, OSError) as exc:
-            raise ManualUnavailable(f"月度规则不可用：{exc}",
-                                    "RULES_UNAVAILABLE") from exc
+        except (signals.SignalError, OSError):
+            # 客户机切月后可能先收到日更报告、后同步月规则代码：人工通道按默认段位口径兜底，不锁死人工买入
+            rules = {"no_new_buy_segments": list(signals.DEFAULT_NO_NEW_BUY_SEGMENTS)}
+            rules_fallback = True
+        t["rules_fallback"] = rules_fallback
         override_required = not signals.new_buy_allowed(rules, seg_id)
         t["override_required"] = override_required
         if override_required:
@@ -402,6 +489,8 @@ def _build_ticket(con, payload: dict, *, for_execute=False) -> dict:
             t["override"] = {"ack": True,
                              "note": ov.get("note") or f"人工覆盖{seg_id}"}
     else:
+        if not t.get("reason"):
+            t["reason"] = "人工减仓"
         h = store.holding_get(con, t["code"])
         if not h or int(h["qty"]) <= 0:
             raise ManualRejected("无持仓", "NO_POSITION")
@@ -441,6 +530,7 @@ def _build_ticket(con, payload: dict, *, for_execute=False) -> dict:
 def _fingerprint(t: dict) -> dict:
     return {"request_hash": t["request_hash"], "price": t["price"],
             "qty": t.get("qty"), "cash_before": t.get("cash_before"),
+            "holding_qty": t.get("holding_qty"), "is_add": bool(t.get("is_add")),
             "sellable_qty": t.get("sellable_qty"),
             "trade_date": t.get("trade_date"),
             "segment_id": t.get("segment_id"), "price_time": t.get("price_time")}
@@ -450,6 +540,7 @@ def _public_result(t: dict, status: str, fill: dict | None = None,
                    rejected: str | None = None, duplicate=False) -> dict:
     out = {"ok": status == "filled", "status": status, "duplicate": duplicate,
            "code": t["code"], "name": t.get("name"), "side": t["side"],
+           "is_add": bool(t.get("is_add")),
            "price": t["price"], "price_time": t.get("price_time"),
            "price_source": t.get("price_source"),
            "price_label": t.get("price_label"),
@@ -484,16 +575,28 @@ def preview(payload: dict) -> dict:
     warnings = []
     if t["side"] == "sell":
         warnings.append(f"今日买入 {int(t.get('holding_qty') or 0) - int(t.get('sellable_qty') or 0)} 股受T+1限制")
-    elif t.get("price_source") == "manual_price":
-        if t.get("backdated"):
+    else:
+        if t.get("is_add"):
             warnings.append(
-                f"按 {t.get('trade_date')} 收盘价成交：入场日、成本与涨跌基准"
-                f"均按该日收盘价 {t['price']:.2f} 计算")
-        else:
-            warnings.append(t.get("price_label") or "人工指定价")
-            warnings.append("自定义价成交仍按今日买入计T+1，次一交易日才可卖")
+                f"人工加仓：持仓将由 {int(t.get('holding_qty') or 0)} 股增至 "
+                f"{int(t.get('holding_qty_after') or 0)} 股（保留原入场日，仅新增股数计当日T+1）"
+            )
+        if not t.get("in_universe", True):
+            warnings.append("该标的当前不在最新生存者报告池中，仅人工持仓跟踪（不参与自动加仓/自动退出）")
+        if t.get("rules_fallback"):
+            warnings.append("未找到当月自动规则文件，人工单按默认段位口径（S4/S5/S6 需覆盖）校验")
+        if t.get("price_source") == "manual_price":
+            if t.get("backdated"):
+                warnings.append(
+                    f"按 {t.get('trade_date')} 收盘价成交：入场日、成本与涨跌基准"
+                    f"均按该日收盘价 {t['price']:.2f} 计算")
+            else:
+                warnings.append(t.get("price_label") or "人工指定价")
+                warnings.append("自定义价成交仍按今日买入计T+1，次一交易日才可卖")
     return {"ok": True, "preview_token": token, "client_token": t["client_token"],
-            "side": t["side"], "code": t["code"], "name": t.get("name"),
+            "side": t["side"], "is_add": bool(t.get("is_add")),
+            "in_universe": bool(t.get("in_universe", True)),
+            "code": t["code"], "name": t.get("name"),
             "price": t["price"], "price_time": t["price_time"],
             "price_source": t["price_source"],
             "price_label": t.get("price_label"),
@@ -507,6 +610,9 @@ def preview(payload: dict) -> dict:
             "fees": {k: t.get(k) for k in ("fee", "tax", "transfer_fee")},
             "cash_before": t.get("cash_before"), "cash_after": t.get("cash_after"),
             "sellable_qty": t.get("sellable_qty"), "holding_qty": t.get("holding_qty"),
+            "holding_qty_after": t.get("holding_qty_after"),
+            "avg_cost_before": t.get("avg_cost_before"),
+            "avg_cost_after": t.get("avg_cost_after"),
             "stop": t.get("stop"), "target": t.get("target"),
             "override_required": bool(t.get("override_required")),
             "segment_id": t.get("segment_id"),
@@ -582,11 +688,24 @@ def execute(payload: dict) -> dict:
                             fill = res["fill"]
                             cash = res["cash"]
                             store.update_account_cash(con, cash)
-                            store.manual_position_open(
-                                con, t["code"], t["month_id"], t["trade_date"],
-                                t["price"], stop=t.get("stop"), target=t.get("target"),
-                                stop_pct=t.get("stop_pct"),
-                                target_pct=t.get("target_pct"))
+                            open_metas = [
+                                m for m in store.active_position_meta(con)
+                                if m["code"] == t["code"]
+                            ]
+                            if t.get("is_add") and open_metas:
+                                # 已有活跃持仓加仓：保留原 entry_date/strategy，不建重复 meta 行
+                                for m in open_metas:
+                                    store.position_meta_update_levels(
+                                        con, m["code"], m["strategy"], m["month_id"],
+                                        stop=t.get("stop"), target=t.get("target"),
+                                        stop_pct=t.get("stop_pct"),
+                                        target_pct=t.get("target_pct"))
+                            else:
+                                store.manual_position_open(
+                                    con, t["code"], t["month_id"], t["trade_date"],
+                                    t["price"], stop=t.get("stop"), target=t.get("target"),
+                                    stop_pct=t.get("stop_pct"),
+                                    target_pct=t.get("target_pct"))
                         else:
                             rejected = res.get("rejected") or "买入被拒"
                     else:
@@ -623,13 +742,27 @@ def execute(payload: dict) -> dict:
                 if fill:
                     try:
                         prices = local_match.prepare_prices(con, [t["code"]])
-                        snap = local_match.snapshot(con, prices, now.strftime("%F"))
+                        today_str = now.strftime("%F")
+                        snap = local_match.snapshot(con, prices, today_str)
+                        slice_as_of = local_match.slice_market_info().get("market_as_of")
+                        sync_market_as_of = (slice_as_of
+                                             or store.latest_market_as_of(con)
+                                             or t["price_time"])
                         with con:
                             store.save_sync(con, kind="manual", ok=1,
                                             positions=snap["positions"],
                                             cash=snap["cash"], total=snap["total"],
                                             market_value=snap["market_value"],
-                                            market_as_of=t["price_time"])
+                                            market_as_of=sync_market_as_of)
+                            if con.execute("SELECT 1 FROM nav WHERE trade_date=?",
+                                           (today_str,)).fetchone():
+                                initial = float(config.settings()["initial_assets"])
+                                total = float(snap["total"] or 0.0)
+                                store.upsert_nav(
+                                    con, today_str, total, snap["cash"],
+                                    snap["market_value"],
+                                    round(total / initial, 4) if initial else 1.0,
+                                    config.iso_bjt())
                         from . import report
                         report.refresh_public_snapshot()
                         result["snapshot_refreshed"] = True

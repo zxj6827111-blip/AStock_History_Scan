@@ -58,7 +58,7 @@
   }
 
   async function fetchJson(url) {
-    const r = await fetch(url, {headers: {Accept: "application/json"}});
+    const r = await fetch(url, {cache: "no-store", headers: {Accept: "application/json"}});
     if (r.status === 401) {
       const err = new Error("登录已失效，请重新登录");
       err.status = 401;
@@ -359,6 +359,7 @@
       <td data-label="止损（盘后）" title="收盘检查；触发后生成下一交易日退出计划">${levelCell(p.price, p.stop)}</td>
       <td data-label="目标（盘后）" title="收盘检查；触发后生成下一交易日退出计划">${levelCell(p.price, p.target)}</td>
       <td data-label="操作">
+        <button class="pp-btn pp-mini" type="button" data-manual-buy="${esc(p.code)}">加仓</button>
         <button class="pp-btn pp-mini" type="button" data-manual-sell="partial" data-code="${esc(p.code)}" ${Number(p.sellable_qty || 0) <= 0 ? "disabled" : ""}>减仓</button>
         <button class="pp-btn pp-mini" type="button" data-manual-sell="all" data-code="${esc(p.code)}" ${Number(p.sellable_qty || 0) <= 0 ? "disabled" : ""}>清仓</button>
       </td>
@@ -599,14 +600,15 @@
     overrideBox.classList.toggle("pp-manual-hide", !["S4", "S5", "S6"].includes(seg));
     const universe = d.manual_universe || [];
     const obs = ((d.plans_recent || [])[0] || {}).observations || [];
+    const positions = d.positions || [];
     const codeMap = new Map();
-    for (const x of universe) codeMap.set(x.code, x);
+    for (const p of positions) codeMap.set(p.code, {code: p.code, name: p.name || "", group: "持仓"});
+    for (const x of universe) if (!codeMap.has(x.code)) codeMap.set(x.code, x);
     for (const x of obs) if (!codeMap.has(x.code)) codeMap.set(x.code, x);
     $("pp-manual-codes").innerHTML = [...codeMap.values()]
       .sort((a, b) => String(a.code).localeCompare(String(b.code)))
       .map((x) => `<option value="${esc(x.code)}">${esc(x.name || "")} ${esc(x.group || "")}</option>`)
       .join("");
-    const positions = d.positions || [];
     const prev = $("pp-sell-code").value;
     $("pp-sell-code").innerHTML = positions.map((p) =>
       `<option value="${esc(p.code)}">${esc(p.code)} ${esc(p.name || "")} · 可卖 ${num(p.sellable_qty, 0)}</option>`).join("");
@@ -679,8 +681,11 @@
     S.manualPreview = {out, payload};
     const fees = out.fees || {};
     const rows = [
-      ["方向", out.side === "buy" ? "人工建仓" : "人工减仓/清仓"],
+      ["方向", out.side === "buy" ? (out.is_add ? "人工加仓" : "人工建仓") : "人工减仓/清仓"],
       ["代码 / 名称", `${out.code} ${out.name || ""}`],
+      ...(out.side === "buy" && out.is_add
+        ? [["持仓变化", `${num(out.holding_qty, 0)} → ${num(out.holding_qty_after, 0)} 股 · 均价 ${num(out.avg_cost_before)} → ${num(out.avg_cost_after)}`]]
+        : []),
       ["计入日期", out.trade_date
         ? `${out.trade_date}${out.backdated ? "（按收盘价回填）" : ""}` : "—"],
       ["成交价 / 行情", `${num(out.price)} · ${out.price_label || ""} ${shortDT(out.price_time)}`],
@@ -692,7 +697,8 @@
       ["费用", `佣 ${num(fees.fee)} / 印 ${num(fees.tax)} / 过 ${num(fees.transfer_fee)}`],
       ["现金", `${num(out.cash_before)} → ${num(out.cash_after)}`],
       ["止损 / 目标", out.side === "buy"
-        ? `${num(out.stop)} / ${num(out.target)}` : "沿用原持仓止损/目标"],
+        ? `${out.stop == null ? "—" : num(out.stop)} / ${out.target == null ? "—" : num(out.target)}`
+        : "沿用原持仓止损/目标"],
       ["策略口径", `${out.segment_id || "—"}段${out.override_required ? " · 人工覆盖自动禁买" : ""}`],
     ];
     $("pp-confirm-body").innerHTML = rows.map(([k, v]) =>
@@ -730,12 +736,21 @@
       button.disabled = false;
       showStatus(`预览失败：${exc.message}`, true);
       const body = exc.body || {};
-      if (S.manualSide === "buy" && exc.code === "NO_CURRENT_QUOTE"
+      if (S.manualSide === "buy" && exc.code === "OVERRIDE_REQUIRED") {
+        $("pp-buy-override-box").classList.remove("pp-manual-hide");
+        showManualError(
+          `${exc.message}：已为你展开“人工覆盖”勾选项，勾选后再次点击「预览买入」即可。`,
+          "pp-buy-override");
+      } else if (S.manualSide === "buy"
+          && (exc.code === "NO_CURRENT_QUOTE" || exc.code === "QUOTE_STALE")
           && body.reference_close) {
         $("pp-buy-price").value = String(body.reference_close);
+        const prefix = exc.code === "QUOTE_STALE"
+          ? "行情超过45分钟未更新（可先点右上角「日更」）：已暂填"
+          : "无当日行情：已填入";
         showManualError(
-          `无当日行情：已填入 ${body.reference_date || "最近交易日"} 收盘价 `
-          + `${body.reference_close} 元，可直接再次预览（成交计入该交易日，成本按该收盘价）`,
+          `${prefix} ${body.reference_date || "最近交易日"} 参考价 `
+          + `${body.reference_close} 元，可直接再次预览，或修改成交价后再提交`,
           "pp-buy-price");
       } else {
         showManualError(`预览失败：${exc.message}`, exc.field);
@@ -771,6 +786,15 @@
         $("pp-confirm-submit").disabled = true;
       }
     }
+  }
+
+  function fillBuyFromPosition(code) {
+    setManualTab("buy");
+    $("pp-buy-code").value = code;
+    showManualError("");
+    $("pp-manual-card").scrollIntoView({behavior: "smooth", block: "start"});
+    if ($("pp-buy-mode").value === "qty") $("pp-buy-qty").focus();
+    else $("pp-buy-amount").focus();
   }
 
   function fillSellFromPosition(code, mode) {
@@ -812,8 +836,19 @@
         if (p) $("pp-sell-qty").value = String(Number(p.sellable_qty || 0));
       }));
     document.querySelector("#pp-positions tbody").addEventListener("click", (e) => {
+      const buyBtn = e.target.closest("[data-manual-buy]");
+      if (buyBtn) {
+        fillBuyFromPosition(buyBtn.dataset.manualBuy);
+        return;
+      }
       const btn = e.target.closest("[data-manual-sell]");
       if (btn) fillSellFromPosition(btn.dataset.code, btn.dataset.manualSell);
+    });
+    $("pp-confirm-dialog").addEventListener("close", () => {
+      if (!S.manualPending) {
+        S.manualOpen = false;
+        S.manualPreview = null;
+      }
     });
     $("pp-confirm-ack").addEventListener("change", () => {
       $("pp-confirm-submit").disabled = !$("pp-confirm-ack").checked || !S.manualPreview;
@@ -895,7 +930,8 @@
     if (S.stopped) return;
     const mySeq = ++S.seq;
     try {
-      const d = await fetchJson("/api/paper/latest");
+      const url = manual ? "/api/paper/latest?refresh=1" : "/api/paper/latest";
+      const d = await fetchJson(url);
       if (mySeq !== S.seq) return;   // 已有更新的请求，丢弃本次
       S.lastGood = d;
       if (S.manualOpen || S.manualPending) return;  // 人工表单/弹窗期间不重绘

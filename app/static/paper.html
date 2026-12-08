@@ -223,15 +223,15 @@
     </div>
     <p class="pp-note" id="pp-manual-warning"></p>
     <div class="pp-manual-actions">
-      <button class="pp-btn primary" id="pp-manual-tab-buy" type="button">人工建仓</button>
+      <button class="pp-btn primary" id="pp-manual-tab-buy" type="button">人工建仓 / 加仓</button>
       <button class="pp-btn" id="pp-manual-tab-sell" type="button">减仓 / 清仓</button>
     </div>
     <p class="pp-alert pp-manual-hide" id="pp-manual-error" role="alert"></p>
     <form id="pp-form-buy">
       <div class="pp-manual-grid">
         <div class="pp-manual-field">
-          <label for="pp-buy-code">代码（最新报告池）</label>
-          <input id="pp-buy-code" list="pp-manual-codes" autocomplete="off" placeholder="000001.SZ">
+          <label for="pp-buy-code">代码（支持任意沪深A股，下拉为报告池与持仓）</label>
+          <input id="pp-buy-code" list="pp-manual-codes" autocomplete="off" placeholder="000001.SZ 或 000001">
           <datalist id="pp-manual-codes"></datalist>
         </div>
         <div class="pp-manual-field">
@@ -268,7 +268,7 @@
         </div>
         <div class="pp-manual-field">
           <label for="pp-buy-reason">人工原因（选填）</label>
-          <input id="pp-buy-reason" maxlength="120" placeholder="可不填，默认“人工建仓”">
+          <input id="pp-buy-reason" maxlength="120" placeholder="可不填，默认“人工建仓/加仓”">
         </div>
         <div class="pp-manual-field pp-manual-wide pp-manual-hide" id="pp-buy-override-box">
           <label>
@@ -279,8 +279,8 @@
         </div>
       </div>
       <div class="pp-manual-actions">
-        <button class="pp-btn primary" id="pp-buy-preview" type="button">预览建仓</button>
-        <span class="pp-note">不允许重复买入已有持仓；默认止损−5%、目标+3%；按收盘价成交时，入场日与成本都按该交易日收盘价计。</span>
+        <button class="pp-btn primary" id="pp-buy-preview" type="button">预览买入</button>
+        <span class="pp-note">支持对已有持仓继续加仓（加权均价计算成本，仅新增股数计当日T+1）；默认止损−5%、目标+3%（留空则加仓沿用原持仓止损/目标）。</span>
       </div>
     </form>
     <form id="pp-form-sell" class="pp-manual-hide">
@@ -385,6 +385,6 @@
 
 <script src="main_return.js?v=1"></script>
 <script src="/static/nav_shell.js?v=1.0.6"></script>
-<script src="paper.js?v=1.7.1"></script>
+<script src="paper.js?v=1.7.2"></script>
 </body>
 </html>

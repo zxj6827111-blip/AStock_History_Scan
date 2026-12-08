@@ -670,8 +670,11 @@ class Handler(BaseHTTPRequestHandler):
             origin = str(self.headers.get("Origin") or "")
             host = str(self.headers.get("Host") or "")
             if origin:
-                allowed = {f"http://{host}", f"http://127.0.0.1:{self.server.server_address[1]}",
+                allowed = {f"http://127.0.0.1:{self.server.server_address[1]}",
                            f"http://localhost:{self.server.server_address[1]}"}
+                if host:
+                    allowed.add(f"http://{host}")
+                    allowed.add(f"https://{host}")
                 if origin not in allowed:
                     return self._send(403, json.dumps(
                         {"ok": False, "error": "ORIGIN_FORBIDDEN"},

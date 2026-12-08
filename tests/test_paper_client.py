@@ -334,5 +334,89 @@ class TestCrossPlatformLock(ClientTestBase):
         lock.release(fh2)
 
 
+class TestSliceChangeAutoSync(ClientTestBase):
+    def _write_slice(self, path: Path, trade_date: str, close: float,
+                     session: str, asof_time: str, built_at_bjt: str) -> None:
+        import sqlite3
+        con = sqlite3.connect(str(path))
+        con.execute("DROP TABLE IF EXISTS bars")
+        con.execute("DROP TABLE IF EXISTS meta")
+        con.execute("CREATE TABLE bars (code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        con.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        con.executemany(
+            "INSERT INTO bars VALUES (?,?,?,?,?,?,?)",
+            [
+                ("000656", "2026-12-07", 1.00, 1.02, 0.99, 1.00, 1e6),
+                ("000656", trade_date, 1.01, close + 0.02, 0.99, close, 1.5e6),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO meta VALUES (?,?)",
+            [
+                ("month_id", "2026-M11"),
+                ("latest_trade_date", trade_date),
+                ("session", session),
+                ("asof_time", asof_time),
+                ("built_at_bjt", built_at_bjt),
+            ],
+        )
+        con.commit()
+        con.close()
+
+    def test_slice_update_immediately_revaluates_manual_holdings_and_api_refresh(self):
+        config.ensure_client_settings()
+        slice_path = Path(self._tmp.name) / "current_month.sqlite"
+        os.environ["BAZI_PAPER_SLICE_DB"] = str(slice_path)
+        self._write_slice(slice_path, "2026-12-08", 1.05, "INTRADAY", "10:30", "2026-12-08T10:35:00+08:00")
+
+        con = store.connect()
+        try:
+            with con:
+                store.create_account(con, 1_000_000.0)
+                store.update_account_cash(con, 975_000.0)
+                store.holding_set(con, "000656.SZ", "金科股份", 25000, 1.00)
+                store.manual_position_open(con, "000656.SZ", "2026-M11", "2026-12-07", 1.00, stop=0.95, target=1.03)
+                store.save_sync(con, kind="manual", ok=1, positions=[], cash=975_000.0,
+                                total=1_000_000.0, market_value=25_000.0,
+                                market_as_of="2026-12-07 15:00")
+        finally:
+            con.close()
+
+        res1 = client.sync_if_slice_updated()
+        self.assertEqual(res1["status"], "synced")
+        self.assertEqual(res1["market_as_of"], "2026-12-08 10:30")
+        snap1 = json.loads((self.local_public / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap1["market_as_of"], "2026-12-08 10:30")
+        self.assertAlmostEqual(snap1["positions"][0]["price"], 1.05)
+        self.assertAlmostEqual(snap1["positions"][0]["pnl"], 1250.0)
+        self.assertAlmostEqual(snap1["summary"]["total"], 1_001_250.0)
+
+        # 未改切片再次检查应幂等跳过
+        self.assertEqual(client.sync_if_slice_updated()["status"], "unchanged")
+
+        # 收盘 PM 切片到来：持仓重估并同步写当日 NAV
+        self._write_slice(slice_path, "2026-12-08", 1.12, "PM", "", "2026-12-08T19:05:00+08:00")
+        res2 = client.sync_if_slice_updated()
+        self.assertEqual(res2["status"], "synced")
+        self.assertEqual(res2["market_as_of"], "2026-12-08 15:00")
+        snap2 = json.loads((self.local_public / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap2["market_as_of"], "2026-12-08 15:00")
+        self.assertAlmostEqual(snap2["positions"][0]["price"], 1.12)
+        self.assertAlmostEqual(snap2["summary"]["total"], 1_003_000.0)
+        self.assertTrue(any(r["date"] == "2026-12-08" and abs(r["total"] - 1_003_000.0) < 1e-6 for r in snap2["equity"]))
+
+        # 通过 /api/paper/latest?refresh=1 直接触发同步
+        self._write_slice(slice_path, "2026-12-08", 1.16, "PM", "", "2026-12-08T19:10:00+08:00")
+        saved = os.environ.pop("BAZI_PAPER_PUBLIC_DIR", None)
+        try:
+            import paper_api
+            snap3 = paper_api.dispatch("/api/paper/latest", {"refresh": ["1"]})
+        finally:
+            if saved is not None:
+                os.environ["BAZI_PAPER_PUBLIC_DIR"] = saved
+        self.assertAlmostEqual(snap3["positions"][0]["price"], 1.16)
+        self.assertAlmostEqual(snap3["summary"]["total"], 1_004_000.0)
+
+
 if __name__ == "__main__":
     unittest.main()

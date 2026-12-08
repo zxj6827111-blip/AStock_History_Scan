@@ -192,6 +192,15 @@ class TestHttpAuth(unittest.TestCase):
                 headers={"Origin": "http://evil.example"})
             self.assertEqual(code, 403)
             self.assertEqual(json.loads(body)["error"], "ORIGIN_FORBIDDEN")
+            # HTTPS 同源（反代域名访问）允许通过同源检查，进入业务参数校验
+            code_https, body_https, _ = self._post(
+                "/api/paper/manual/order",
+                {"side": "buy", "code": "000001.SZ", "amount": 1000,
+                 "reason": "test", "client_token": "abcdefgh",
+                 "preview_token": "p"},
+                headers={"Origin": f"https://127.0.0.1:{self.port}"})
+            self.assertEqual(code_https, 400)
+            self.assertEqual(json.loads(body_https)["error"], "CONFIRM_REQUIRED")
             code, body, _ = self._post(
                 "/api/paper/manual/order",
                 {"side": "buy", "code": "000001.SZ", "amount": 1000,

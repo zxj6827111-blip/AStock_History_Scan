@@ -214,6 +214,12 @@ def _worker() -> None:
             errors="replace", timeout=RUN_TIMEOUT_SECONDS, env=env)
         output = (proc.stdout or "") + "\n" + (proc.stderr or "")
         result, message, date = _interpret(output, proc.returncode)
+        if result == "updated":
+            try:
+                from paper_trade import client as paper_client
+                paper_client.sync_if_slice_updated()
+            except Exception:  # noqa: BLE001
+                pass
     except subprocess.TimeoutExpired:
         result, message = "failed", f"更新超过 {RUN_TIMEOUT_SECONDS // 60} 分钟没有结束，已停止等待"
     except OSError as exc:
@@ -296,7 +302,13 @@ def _loop_forever(mod) -> None:
             if last_ts == 0.0 or mod.due(now, last_ts):
                 _set_auto(True)
                 try:
-                    mod.run_cycle(ROOT, cfg, quiet=quiet)
+                    cycle_status = mod.run_cycle(ROOT, cfg, quiet=quiet)
+                    if cycle_status == "updated":
+                        try:
+                            from paper_trade import client as paper_client
+                            paper_client.sync_if_slice_updated()
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     _set_auto(False)
                 last_ts = time.time()

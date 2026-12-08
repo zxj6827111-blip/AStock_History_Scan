@@ -15,13 +15,16 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config, engine, report, store
+from . import config, engine, local_match, report, store
 
 _SEED_FILE = "client_seed.json"
 _REPORTS_FILE = "client_reports.json"
+_SLICE_FILE = "client_slice_state.json"
 _REPORT_KEEP_DAYS = 7
 _MAX_REPORT_FAILURES = 3
 _START_LOCK = threading.Lock()
+_SLICE_SYNC_LOCK = threading.Lock()
+_SLICE_FAST_SIG: tuple | None = None
 _STARTED = False
 
 
@@ -393,6 +396,73 @@ def finalize_new_reports() -> dict:
     return {"status": "ok", "processed": len(processed)}
 
 
+def _latest_report_sig() -> tuple[int, int]:
+    p = _reports_dir() / "latest.json"
+    try:
+        st = p.stat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return 0, 0
+
+
+def sync_if_slice_updated(force: bool = False) -> dict:
+    """检测到行情切片或最新报告变化时，立即重估客户机本机账本并刷新快照。"""
+    global _SLICE_FAST_SIG
+    if not config.client_paper_enabled():
+        return {"status": "disabled"}
+    slice_path = config.slice_db_path()
+    try:
+        st = slice_path.stat()
+    except OSError:
+        return {"status": "no_slice"}
+    rep_sig = _latest_report_sig()
+    fast = (str(slice_path), str(config.private_dir()),
+            int(st.st_mtime_ns), int(st.st_size), rep_sig)
+    pub_latest = config.local_public_dir() / "latest.json"
+    if not force and fast == _SLICE_FAST_SIG and pub_latest.is_file():
+        return {"status": "unchanged"}
+
+    with _SLICE_SYNC_LOCK:
+        dbp = config.db_path()
+        if not dbp.is_file():
+            return {"status": "no_account"}
+        con = store.connect()
+        try:
+            if store.get_account(con) is None:
+                return {"status": "no_account"}
+        finally:
+            con.close()
+        info = local_match.slice_market_info(slice_path)
+        if not info:
+            return {"status": "no_slice"}
+        sig_obj = {
+            "mtime_ns": info.get("mtime_ns"),
+            "size": info.get("size"),
+            "latest_trade_date": info.get("latest_trade_date"),
+            "session": info.get("session"),
+            "asof_time": info.get("asof_time"),
+            "built_at_bjt": info.get("built_at_bjt"),
+            "report_sig": list(rep_sig),
+        }
+        state_path = config.private_dir() / _SLICE_FILE
+        prev = _read_json(state_path)
+        if not force and pub_latest.is_file() and all(
+                prev.get(k) == v for k, v in sig_obj.items()):
+            _SLICE_FAST_SIG = fast
+            return {"status": "unchanged"}
+        nav_date = info["latest_trade_date"] if info.get("is_eod") else None
+        res = engine.snapshot_now(
+            kind="slot",
+            market_as_of=info.get("market_as_of"),
+            update_nav_date=nav_date,
+        )
+        if res.get("status") == "ok":
+            _write_state(state_path, {**sig_obj, "synced_at": config.iso_bjt()})
+            _SLICE_FAST_SIG = fast
+            return {"status": "synced", "market_as_of": info.get("market_as_of")}
+        return res
+
+
 def ensure_client_paper() -> dict:
     """确保客户机本机模拟盘可用：配置 → 账户 → 种子快照。"""
     settings_info = config.ensure_client_settings()
@@ -410,11 +480,17 @@ def ensure_client_paper() -> dict:
     finally:
         con.close()
     try:
-        report.refresh_public_snapshot()
+        sync_res = sync_if_slice_updated()
     except Exception as exc:  # noqa: BLE001
-        config.log(f"客户机启动快照刷新失败（不影响账本）：{exc}")
+        sync_res = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        config.log(f"客户机切片同步失败（不影响账本）：{exc}")
+    if sync_res.get("status") != "synced":
+        try:
+            report.refresh_public_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            config.log(f"客户机启动快照刷新失败（不影响账本）：{exc}")
     return {"enabled": True, "settings": settings_info,
-            "account": account, "seed": seed}
+            "account": account, "seed": seed, "slice_sync": sync_res}
 
 
 def start_client() -> dict:
@@ -432,6 +508,10 @@ def start_client() -> dict:
 
     def loop():
         while True:
+            try:
+                sync_if_slice_updated()
+            except Exception as exc:  # noqa: BLE001
+                config.log(f"客户机切片重估异常（不影响页面）：{type(exc).__name__}: {exc}")
             try:
                 engine.tick(config.now_bjt())
             except Exception as exc:  # noqa: BLE001

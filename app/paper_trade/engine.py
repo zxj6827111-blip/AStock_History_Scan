@@ -317,8 +317,9 @@ def execute_due(now=None) -> dict:
         store.release_lock(lock)
 
 
-def snapshot_now(kind: str = "slot", market_as_of=None) -> dict:
-    """本地后端：立即按最新切片重估并刷新公开快照（每个盘中档报告后调用）。
+def snapshot_now(kind: str = "slot", market_as_of=None,
+                 update_nav_date: str | None = None) -> dict:
+    """本地后端：立即按最新切片重估并刷新公开快照（每个盘中档报告后/客户机换切片后调用）。
 
     market_as_of 是行情源的实际截止时间，不能用页面刷新时间代替。
     雪球后端不强制回读（会触网），仍按 tick 的 30 分钟节流。
@@ -332,6 +333,17 @@ def snapshot_now(kind: str = "slot", market_as_of=None) -> dict:
         con = store.connect()
         try:
             res = _do_sync(con, kind=kind, market_as_of=market_as_of)
+            if update_nav_date and res.get("ok"):
+                sync = store.latest_sync(con)
+                if sync:
+                    initial = float(config.settings()["initial_assets"])
+                    total = float(sync.get("total") or 0.0)
+                    nav = round(total / initial, 4) if initial else 1.0
+                    with con:
+                        store.upsert_nav(
+                            con, str(update_nav_date), total,
+                            sync.get("cash"), sync.get("market_value"),
+                            nav, sync.get("synced_at") or config.iso_bjt())
         finally:
             con.close()
         report.refresh_public_snapshot()
@@ -561,9 +573,9 @@ def _do_sync(con, kind="read", client=None, market_as_of=None) -> dict:
         try:
             from . import local_match
             snap = local_match.snapshot(con, local_match.prepare_prices(con))
-            # 30 分钟 read 回读只重估，不带新的档位时间；沿用上一档 slot 的
-            # market_as_of，页面才不会在两次 slot 之间退回“档位未记”。
-            carried = market_as_of or store.latest_market_as_of(con)
+            # 30 分钟 read 回读也优先取当前切片自带的行情截止，避免一直沿用旧档位时间。
+            slice_as_of = local_match.slice_market_info().get("market_as_of")
+            carried = market_as_of or slice_as_of or store.latest_market_as_of(con)
             with con:
                 store.save_sync(con, kind=kind, ok=1,
                                 positions=snap["positions"],

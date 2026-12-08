@@ -54,7 +54,19 @@ def _read_json(name: str) -> dict:
         raise PaperUnavailable(f"快照无法读取：{name}") from exc
 
 
-def latest() -> dict:
+def _maybe_sync_client(force: bool = False) -> None:
+    if os.environ.get("BAZI_PAPER_PUBLIC_DIR"):
+        return
+    try:
+        if paper_config.client_paper_enabled():
+            from paper_trade import client as paper_client
+            paper_client.sync_if_slice_updated(force=force)
+    except Exception:  # noqa: BLE001  同步失败时保留旧快照供页面读取
+        pass
+
+
+def latest(force_refresh: bool = False) -> dict:
+    _maybe_sync_client(force=force_refresh)
     return _read_json("latest.json")
 
 
@@ -109,6 +121,7 @@ def trades() -> dict:
 
 
 def equity() -> dict:
+    _maybe_sync_client(force=False)
     p = _public_dir() / "nav.jsonl"
     if not p.is_file():
         raise PaperUnavailable("缺少快照：nav.jsonl")
@@ -125,8 +138,9 @@ def equity() -> dict:
 
 
 def dispatch(path: str, q: dict) -> dict:
+    force = (q.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
     if path == "/api/paper/latest":
-        return latest()
+        return latest(force_refresh=force)
     if path == "/api/paper/summary":
         return summary()
     if path == "/api/paper/positions":
