@@ -21,7 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path("/Volumes/workSSD/software development/AStock_History_Scan")
@@ -230,7 +230,7 @@ def due_month() -> tuple[str | None, dict]:
            "now": now_bjt().strftime("%F %T")}
     for r in future[:1]:
         end_at = datetime.fromisoformat(r["end_at"])
-        end_d = end_at.date()
+        end_d = end_at.date() if end_at.time() >= dtime(9, 30) else (end_at.date() - timedelta(days=1))
         ltd = last_weekday(end_d)
         ctx.update({"end_at": r["end_at"], "last_trading_day": ltd.isoformat()})
         if now_bjt() < end_at:
@@ -277,7 +277,10 @@ def unfinished_month() -> tuple[str | None, dict]:
             continue
         if (p / "post_promote.done").is_file() and not all(
                 (p / f"{st}.done").is_file() for st in ("pack", "seg")):
-            return p.name, {"resume": True, "db_max": prev_month(p.name),
+            prev = prev_month(p.name)
+            if prev is None:
+                continue
+            return p.name, {"resume": True, "db_max": prev,
                             "reason": "RESUME_UNFINISHED", "stage_done": sorted(
                                 q.stem.replace(".done", "") for q in p.glob("*.done"))}
     return None, {}
@@ -290,7 +293,7 @@ def stamp_dir(month: str) -> Path:
 
 
 def done(month: str, stage: str) -> bool:
-    return (stamp_dir(month) / f"{stage}.done").is_file()
+    return (WORK / month / f"{stage}.done").is_file()
 
 
 def mark(month: str, stage: str, info: dict | None = None) -> None:
@@ -361,9 +364,16 @@ def plan_stages(month: str, base: Path, base_month: str) -> list[tuple[str, list
     stages = []
     stages.append(("source", [[nas_python(), str(ROOT / "scripts/fetch_nas_source.py"),
                                "--from-remote-list"]], {}))
-    nas_old = stamp_dir(month) / "nas_source.pre_rollover.duckdb"
+    nas_cur = ROOT / "source_input/nas_source.duckdb"
+    nas_old = WORK / month / "nas_source.pre_rollover.duckdb"
+    nas_prep = (
+        "from pathlib import Path; import shutil, sys; "
+        "cur, bak = Path(sys.argv[1]), Path(sys.argv[2]); "
+        "bak.parent.mkdir(parents=True, exist_ok=True); "
+        "(cur.unlink() if bak.exists() else shutil.move(str(cur), str(bak))) if cur.exists() else None"
+    )
     stages.append(("nas_source", [
-        ["mv", str(ROOT / "source_input/nas_source.duckdb"), str(nas_old)],
+        [PY311, "-c", nas_prep, str(nas_cur), str(nas_old)],
         [PY311, str(ROOT / "scripts/build_source_input.py")]], {}))
     stages.append(("post_staging", [[PY311, str(d / "tools/post_month.py"), "--month", month,
                                      "--as-of", source_max_date() or "", "--mode", "staging"]], {}))
@@ -415,6 +425,8 @@ def main() -> int:
     ap.add_argument("--watch", action="store_true")
     ap.add_argument("--force", default=None)
     args = ap.parse_args()
+    if args.watch and not args.dry_run:
+        args.execute = True
 
     def one_round(explicit: bool = False) -> int:
         month, ctx = unfinished_month()

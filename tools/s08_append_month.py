@@ -470,7 +470,8 @@ def stage_apply() -> None:
         "SELECT 'n_down', count(*) FROM segments WHERE direction='down' UNION ALL "
         "SELECT 'n_tol_up', count(*) FROM segments WHERE direction='up' AND exact=0 UNION ALL "
         "SELECT 'n_tol_down', count(*) FROM segments WHERE direction='down' AND exact=0 UNION ALL "
-        "SELECT 'n_stocks', count(DISTINCT code) FROM segments").fetchall())
+        "SELECT 'n_stocks', count(DISTINCT code) FROM segments UNION ALL "
+        "SELECT 'n_stocks_with_segments', count(DISTINCT code) FROM segments").fetchall())
     stats["n_identities"] = len(idents)
     stats["created_bjt"] = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     stats["library_last_month"] = MONTH
@@ -493,13 +494,24 @@ def stage_apply() -> None:
     log("apply 完成（尚未切换）")
 
 
+def _db_has_month(db_path: str, month: str) -> bool:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        meta = dict(con.execute(
+            "SELECT key, value FROM meta WHERE key IN ('library_last_month', 'library_extra_months')"
+        ).fetchall())
+    finally:
+        con.close()
+    if str(meta.get("library_last_month") or "").strip() == month:
+        return True
+    extra = [x.strip() for x in str(meta.get("library_extra_months") or "").split(",") if x.strip()]
+    return month in extra
+
+
 def stage_swap() -> None:
     if not (os.path.exists(PARQ_NEW) and os.path.exists(DB_NEW)):
-        con = sqlite3.connect(f"file:{OUT_DB}?mode=ro", uri=True)
-        hit = con.execute("SELECT 1 FROM segments WHERE pillar=? LIMIT 1", (PILLAR,)).fetchone()
-        con.close()
-        if hit:
-            log(f"正式段库里已有 {PILLAR}，视为已换库，跳过")
+        if _db_has_month(OUT_DB, MONTH):
+            log(f"正式段库 meta 已含 {MONTH}（{PILLAR}），视为已换库，跳过")
             return
         raise SystemExit("BLOCKED：apply 产物不在（parquet_n3_new / *.new.sqlite），先跑 --stage apply")
     # 页面按请求打开段库（无常驻句柄），两次改名之间只有毫秒窗口，不用停服务。
@@ -567,8 +579,8 @@ def stage_publish() -> None:
         "n_down": int(meta.get("n_down", 0)),
         "n_tol_up": int(meta.get("n_tol_up", 0)),
         "n_tol_down": int(meta.get("n_tol_down", 0)),
-        "n_stocks": int(meta.get("n_stocks_with_segments", 0)),
-        "n_stocks_with_segments": int(meta.get("n_stocks_with_segments", 0)),
+        "n_stocks": int(meta.get("n_stocks_with_segments") or meta.get("n_stocks") or 0),
+        "n_stocks_with_segments": int(meta.get("n_stocks_with_segments") or meta.get("n_stocks") or 0),
         "n_identities": int(meta.get("n_identities", 0)),
         "built_at_bjt": datetime.now(BJT).isoformat(timespec="seconds"),
     }

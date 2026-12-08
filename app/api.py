@@ -4009,11 +4009,11 @@ def _live_window_table(layer, month_id, start_at, end_at, zq_at=None):
     live_mid = str(meta.get("month_id") or "")
     asof = str(meta.get("latest_trade_date") or "")
     if live_mid != month_id:
-        # 交节当天新月还没有首根日K（首交易日未到）：切片合法地停在上月，
-        # 各窗按 waiting 呈现；落后超过一周才算真的 stale
+        # 交节当天/周末长假期间新月还没有首根日K（首交易日未到）：切片合法地停在上月，
+        # 各窗按 waiting 呈现；落后超过两周（覆盖长假）才算真的 stale
         d0, _d_end = _anchor_dates(start_at, end_at)
         if not (asof and asof < d0.isoformat()
-                and (d0 - datetime.fromisoformat(asof).date()).days <= 7):
+                and (d0 - datetime.fromisoformat(asof).date()).days <= 14):
             return None, meta, f"日更切片停在 {live_mid or '—'}，还没更新到 {month_id}"
     if not asof:
         return None, meta, "日更切片没有最新交易日"
@@ -4347,10 +4347,11 @@ def _live_snapshot(identity, pillar, rule_day_from, rule_day_to, cur, month_id, 
             ws, we = bounds if bounds else _win_bounds(
                 cur["start_at"], cur["end_at"], rule_day_from, rule_day_to)
             if str(meta.get("month_id") or "") != cur["month_id"]:
-                # 交节当天新月还没有首根日K（首交易日未到）：切片合法地停在上月，
-                # 按 waiting 呈现；落后超过一周才算真的未更新
-                if asof and asof < ws.isoformat() and \
-                        (ws - datetime.fromisoformat(asof).date()).days <= 7:
+                # 交节当天/周末长假期间新月还没有首根日K（首交易日未到）：切片合法地停在上月，
+                # 以本月首日 d0 判是否还在开窗前；落后超过两周（覆盖长假）才算真的未更新
+                d0, _d_end = _anchor_dates(cur["start_at"], cur["end_at"])
+                if asof and asof < d0.isoformat() and \
+                        (d0 - datetime.fromisoformat(asof).date()).days <= 14:
                     return {"status": "waiting", "start": ws.isoformat(),
                             "end": we.isoformat(), "asof": asof,
                             "month_id": cur["month_id"],
