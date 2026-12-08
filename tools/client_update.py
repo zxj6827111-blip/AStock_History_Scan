@@ -500,7 +500,7 @@ def _apply_seg_pack(root: Path, base: str, token: str, man: dict, state: dict,
                 tmp.unlink(missing_ok=True)
                 _log(root, "[需全量] 100%段基础库还是旧 schema，跳过本次 v2 增量；"
                            "请先替换 parquet_n3 基础库（约 3.7GB）")
-                return 0
+                return "gap"
         for f in pm.get("files") or []:
             data = zf.read(f["path"])
             if len(data) != int(f.get("bytes", -1)):
