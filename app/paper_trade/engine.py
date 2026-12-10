@@ -111,7 +111,7 @@ def finalize_from_report(info: dict) -> dict:
                 month_positions = store.month_positions(con, str(rep["month_id"]))
                 plan = signals.build_plan(
                     rep, rules, held, month_positions, execute_date,
-                    _portfolio_label(), report_path.name)
+                    _portfolio_label(), report_path.name, trade_dates=dates)
                 plan["created_at_bjt"] = config.iso_bjt()
                 if cal_warn:   # 日历滞后：工作日推定要进计划告警（页面/卡片可见）
                     plan["warnings"] = list(plan.get("warnings") or []) + [cal_warn]
@@ -700,7 +700,9 @@ def _apply_local_positions(con, plan, result, today) -> None:
                 stop=_fill_level(px, b.get("stop_pct"), b.get("stop")),
                 target=_fill_level(px, b.get("target_pct"), b.get("target")),
                 stop_pct=b.get("stop_pct"), target_pct=b.get("target_pct"),
-                is_probe=1 if b.get("probe") else 0)
+                is_probe=1 if b.get("probe") else 0,
+                entry_segment=b.get("entry_segment"),
+                hold_days=b.get("hold_days"))
         elif f.get("side") == "sell":
             e = exit_by_code.get(code) or {}
             store.close_position(con, code, str(e.get("strategy") or ""),
@@ -772,7 +774,9 @@ def _apply_positions(con, plan, sync, today) -> None:
             con, code, str(b.get("strategy")), month_id, today,
             entry_ref=entry_ref, approx=approx,
             stop=b.get("stop"), target=b.get("target"),
-            is_probe=1 if b.get("probe") else 0)
+            is_probe=1 if b.get("probe") else 0,
+            entry_segment=b.get("entry_segment"),
+            hold_days=b.get("hold_days"))
     for h in intents.get("holds") or []:
         # 收盘确认的试探仓补满后转为正式持仓（不再参与撤回判断）
         if h.get("weight_target") is not None:

@@ -114,3 +114,40 @@ def next_trade_date_fallback(date: str, dates: list[str],
                 f"若为休市日，雪球调仓会被拒并进入对账")
         return cand, warn
     return None, None
+
+
+def trading_days_held(entry_date: str, asof_date: str,
+                      dates: list[str] | None = None) -> int:
+    """计算 [entry_date, asof_date] 闭区间内的已持有交易日数（不含未来）。
+
+    - entry_date 当天记第 1 天（信号日次日开盘成交即第 1 个交易日，持满 x 日后于第 x 日收盘发出退出计划）；
+    - 优先使用真实日历 dates；日历止于 asof_date 之前时，超出部分按工作日估算。
+    """
+    if not entry_date or not asof_date or asof_date < entry_date:
+        return 0
+    if dates:
+        last_cal = dates[-1]
+        in_cal = sum(1 for d in dates if entry_date <= d <= asof_date)
+        if asof_date <= last_cal:
+            return in_cal
+        # 日历止于 asof_date 之前：未覆盖区间按工作日补充
+        start_ext = max(entry_date, (datetime.strptime(last_cal, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d"))
+        cur = datetime.strptime(start_ext, "%Y-%m-%d")
+        end = datetime.strptime(asof_date, "%Y-%m-%d")
+        ext = 0
+        while cur <= end:
+            if cur.weekday() < 5:
+                ext += 1
+            cur += timedelta(days=1)
+        return in_cal + ext
+    try:
+        cur = datetime.strptime(entry_date, "%Y-%m-%d")
+        end = datetime.strptime(asof_date, "%Y-%m-%d")
+    except ValueError:
+        return 0
+    cnt = 0
+    while cur <= end:
+        if cur.weekday() < 5:
+            cnt += 1
+        cur += timedelta(days=1)
+    return cnt

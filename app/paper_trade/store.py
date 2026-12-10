@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS position_meta (
   entry_ref REAL,
   approx_entry INTEGER NOT NULL DEFAULT 0,
   is_probe INTEGER NOT NULL DEFAULT 0,
+  entry_segment TEXT,
+  hold_days INTEGER,
   stop REAL, target REAL,
   stop_pct REAL, target_pct REAL,
   status TEXT NOT NULL DEFAULT 'open',
@@ -180,6 +182,13 @@ def connect(path=None) -> sqlite3.Connection:
         con.commit()
     if "target_pct" not in cols:
         con.execute("ALTER TABLE position_meta ADD COLUMN target_pct REAL")
+        con.commit()
+    # 261203 方法论：记录开仓段位与分段持有期 x（旧仓保持 NULL，不误触到期退出）
+    if "entry_segment" not in cols:
+        con.execute("ALTER TABLE position_meta ADD COLUMN entry_segment TEXT")
+        con.commit()
+    if "hold_days" not in cols:
+        con.execute("ALTER TABLE position_meta ADD COLUMN hold_days INTEGER")
         con.commit()
     pcols = {r[1] for r in con.execute("PRAGMA table_info(plans)")}
     if "kind" not in pcols:
@@ -431,21 +440,25 @@ def baseline(con) -> dict | None:
 def position_meta_open(con, code: str, strategy: str, month_id: str,
                        entry_date: str, entry_ref=None, approx: int = 0,
                        stop=None, target=None, is_probe: int = 0,
-                       stop_pct=None, target_pct=None) -> None:
+                       stop_pct=None, target_pct=None,
+                       entry_segment=None, hold_days=None) -> None:
     con.execute(
         "INSERT INTO position_meta (code, strategy, month_id, entry_date,"
-        " entry_ref, approx_entry, is_probe, stop, target, stop_pct, target_pct,"
-        " status, opened_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'open', ?)"
+        " entry_ref, approx_entry, is_probe, entry_segment, hold_days,"
+        " stop, target, stop_pct, target_pct, status, opened_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'open', ?)"
         " ON CONFLICT(code, strategy, month_id) DO UPDATE SET"
         " entry_ref=COALESCE(excluded.entry_ref, entry_ref),"
         " approx_entry=excluded.approx_entry, is_probe=excluded.is_probe,"
+        " entry_segment=COALESCE(excluded.entry_segment, entry_segment),"
+        " hold_days=COALESCE(excluded.hold_days, hold_days),"
         " stop=excluded.stop, target=excluded.target,"
         " stop_pct=COALESCE(excluded.stop_pct, stop_pct),"
         " target_pct=COALESCE(excluded.target_pct, target_pct),"
         " status='open', closed_at=NULL, exit_reason=NULL",
         (code, strategy, month_id, entry_date, entry_ref, int(approx),
-         int(is_probe), stop, target, stop_pct, target_pct, config.iso_bjt()))
+         int(is_probe), entry_segment, hold_days, stop, target, stop_pct,
+         target_pct, config.iso_bjt()))
 
 
 def position_meta_confirm_probe(con, code: str, strategy: str, month_id: str) -> None:

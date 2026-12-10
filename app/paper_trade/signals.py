@@ -1,13 +1,13 @@
 """盘后信号定稿：指定归档报告 → 四类策略意图 → 调仓计划（含语义哈希）。
 
-口径（2026-11-23 实施计划）：
+口径（2026-11-23 实施计划 + 261203 方法论升级）：
 - 只读生成器 stdout 指向的归档 JSON；不读 latest.json；
-- B8：group==B 且 b_tier==B8 且 b_tier_action=='执行' 且 no_chase=false，且段允许新买；
-- S1/C：仅在月度执行配置的 buy_dates（S1 末交易日）从 C 组生成，过期不追；
+- B8：group==B 且 b_tier==B8 且 b_tier_action=='执行' 且 no_chase=false 且非金叉日 >7% 追入，且段允许新买、代理指数非 MA120 上方刚破位；优先水下金叉；
+- S1/C：仅在月度执行配置的 buy_dates（S1 末交易日）从 C 组生成，过期不追；同样应用 261203 质量过滤与水下金叉优先；
 - D_V1：d_v1_state=='first_break_today'（PM 档收盘确认）次日执行；buy_today/expired 不买；
 - D_V2：d_v2_signal=true 仅记录观察信号，全段位不自动生成买单；
-- 已持仓（任意策略）不重复开仓；退出只看止损/破月初价/目标/段规则，不机械追杀分组变化；
-- 报告缺行/缺月度执行配置 → 阻止相关计划并告警，绝不解释成卖出；
+- 退出：止损 / 破月初价 / 目标 / S5 减仓 / S6 清仓 / 261203 分段持有期 x 到期（S1=10、S2=5、S3=3，仅主策略且明确带 hold_days 或 entry_segment 的新仓）；
+- 已持仓（任意策略）不重复开仓；报告缺行/缺月度执行配置 → 阻止相关计划并告警，绝不解释成卖出；
 - 语义哈希只覆盖交易字段（排除 generated_at 等展示字段）：同语义幂等、修订生新计划。
 """
 from __future__ import annotations
@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+
+from . import calendar as pcal
 
 PLAN_SCHEMA = "paper_plan_v1"
 RULES_SCHEMA = "paper_month_rules_v1"
@@ -33,10 +35,40 @@ def new_buy_allowed(rules: dict, segment_id: str) -> bool:
 # 语义哈希覆盖的行字段：只取会改变交易决策的
 _HASH_ROW_KEYS = (
     "code", "name", "group", "b_tier", "b_tier_action", "no_chase", "advice",
+    "underwater_cross", "cross_day_chase", "golden_cross_day_pct",
+    "cross_streak_days", "month_full_cross",
     "close", "month_open", "stop_loss", "break_level", "target_3", "target_5",
     "mtd_pct", "mtm_pct", "dif", "dea", "cross",
     "d_v1_state", "d_v1_trigger_date", "d_v1_buy_ref", "d_v2_signal",
 )
+
+
+def _is_cross_day_chase(row: dict, st: dict) -> bool:
+    """261203 质量过滤：金叉当日涨幅 > 阈值（默认 7%）回避追入。"""
+    if row.get("cross_day_chase"):
+        return True
+    max_pct = st.get("max_cross_day_pct")
+    gc_pct = row.get("golden_cross_day_pct")
+    if max_pct is not None and gc_pct is not None:
+        return float(gc_pct) > float(max_pct)
+    return False
+
+
+def _is_ma120_fresh_break(rep: dict) -> bool:
+    """261203 质量过滤：代理指数处于「非 Bear 下跌·MA120 上方刚破位」最差 Regime。"""
+    proxy = ((rep.get("index_filter") or {}).get("proxy")) or {}
+    return bool(proxy.get("ma120_fresh_break"))
+
+
+def _resolve_hold_days(strategy: str, seg_id: str, rules: dict) -> int | None:
+    """读取 261203 分段持有期 x（S1=10、S2=5、S3=3）；未配置返回 None。"""
+    st = (rules.get("strategies") or {}).get(strategy) or {}
+    by_seg = st.get("hold_days_by_segment") or {}
+    if seg_id and seg_id in by_seg and by_seg[seg_id] is not None:
+        return int(by_seg[seg_id])
+    if st.get("hold_days") is not None:
+        return int(st["hold_days"])
+    return None
 
 
 class SignalError(Exception):
@@ -68,6 +100,7 @@ def semantic_hash(rep: dict) -> str:
         "month_id": rep.get("month_id"),
         "asof_date": rep.get("asof_date"),
         "regime": (rep.get("index_filter") or {}).get("regime"),
+        "ma120_fresh_break": _is_ma120_fresh_break(rep),
         "segment_id": (rep.get("current_segment") or {}).get("id"),
         "rows": [{k: r.get(k) for k in _HASH_ROW_KEYS} for r in rows],
     }
@@ -101,14 +134,16 @@ def _hold(h: dict) -> dict:
             ("code", "strategy", "weight", "stop", "target",
              "stop_pct", "target_pct", "entry_date",
              "entry_ref", "approx_entry", "month_id", "trailing_updated",
-             "is_probe", "weight_target")}
+             "is_probe", "weight_target", "entry_segment", "hold_days")}
 
 
-def build_intents(rep: dict, rules: dict, held: list, month_positions: list) -> dict:
+def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
+                  trade_dates: list[str] | None = None) -> dict:
     """纯函数：报告 + 月度规则 + 当前持仓 → {buys, exits, holds, excluded, warnings, ...}。
 
     held: 活跃持仓（含 adopted 基线仓；weight 取自最近一次成功回读）；
     month_positions: 本月全部开仓记录（含已平仓，供同月去重）；
+    trade_dates: 升序交易日历（用于 261203 分段持有期 x 到期判断）；
     holds 可能带 trailing_updated=True（S4+ 移动止损只上移，引擎负责回写）。
     """
     rows = {str(r.get("code")): r for r in rep.get("rows") or [] if r.get("code")}
@@ -117,14 +152,18 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list) -> 
     seg_id = str((rep.get("current_segment") or {}).get("id") or "")
     signal_date = str(rep.get("asof_date") or "")
     strategies = rules.get("strategies") or {}
+    ma120_break = _is_ma120_fresh_break(rep)
 
     # B8 收盘可执行代码集（供盘中试探的收盘确认/撤回判断，也供新买）
     b8_st = strategies.get("b8") or {}
     b8_allowed = set(b8_st.get("buy_segments") or [])
+    b8_block_ma120 = ma120_break and bool(b8_st.get("avoid_ma120_fresh_break"))
     b8_exec_codes = {
         str(r.get("code")) for r in (rep.get("rows") or [])
         if r.get("group") == "B" and r.get("b_tier") == "B8"
         and r.get("b_tier_action") == "执行" and not r.get("no_chase")
+        and not _is_cross_day_chase(r, b8_st)
+        and not b8_block_ma120
         and seg_id in b8_allowed
     }
 
@@ -159,6 +198,16 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list) -> 
             tgt = h.get("target")
             if tgt is not None and close >= float(tgt):
                 reason = f"收盘 {close} ≥ 目标 {tgt}"
+        # 261203 分段持有期 x 到期退出：仅作用于主策略（b8/s1c）且记录了 hold_days 或 entry_segment 的仓位
+        if reason is None and strategy in MAIN_STRATEGIES:
+            hd = h.get("hold_days")
+            if hd is None and h.get("entry_segment"):
+                hd = _resolve_hold_days(strategy, str(h.get("entry_segment") or ""), rules)
+            entry_dt = str(h.get("entry_date") or "")
+            if hd is not None and int(hd) > 0 and entry_dt and signal_date:
+                held_days = pcal.trading_days_held(entry_dt, signal_date, trade_dates)
+                if held_days >= int(hd):
+                    reason = f"持有期到期（已持 {held_days}/{int(hd)} 交易日，261203 分段 x={int(hd)}）"
         if reason is not None:
             exits.append({"code": code, "strategy": strategy,
                           "month_id": h.get("month_id"),
@@ -287,6 +336,7 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list) -> 
         stop = round(entry_ref * (1 + stop_pct / 100.0), 2)
         target = (round(entry_ref * (1 + float(tgt_pct) / 100.0), 2)
                   if tgt_pct is not None else None)
+        hold_days = _resolve_hold_days(strategy, seg_id, rules) if strategy in MAIN_STRATEGIES else None
         buys.append({
             "code": code, "name": row.get("name"), "strategy": strategy,
             "weight": weight, "reason": why,
@@ -294,39 +344,67 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list) -> 
             # 止损/目标由引擎按成交价 × stop_pct/target_pct 重算。
             "entry_ref": entry_ref, "stop": stop, "target": target,
             "stop_pct": stop_pct, "target_pct": tgt_pct,
+            "entry_segment": seg_id or None, "hold_days": hold_days,
             "break_level": row.get("break_level"), "approx_entry": True,
         })
         total = round(total + weight, 4)
 
-    # B8 执行档（MTD 降序，与报告排序一致；no_chase/段外只记排除原因）
+    # B8 执行档（261203：优先水下金叉、次按 MTD 降序；拦截 no_chase / 金叉日>7% / MA120刚破位）
     st = strategies.get("b8") or {}
     if st.get("enabled"):
         allowed = set(st.get("buy_segments") or [])
         cands = [r for r in (rep.get("rows") or [])
                  if r.get("group") == "B" and r.get("b_tier") == "B8"
                  and r.get("b_tier_action") == "执行"]
-        for r in sorted(cands, key=lambda x: -float(x.get("mtd_pct") or 0)):
+        for r in sorted(cands, key=lambda x: (
+                0 if x.get("underwater_cross") else 1,
+                -float(x.get("mtd_pct") or 0))):
             code = str(r.get("code"))
             if r.get("no_chase"):
                 excluded.append({"code": code, "strategy": "b8",
                                  "reason": "MTM>15 不追（no_chase）"})
                 continue
+            if _is_cross_day_chase(r, st):
+                excluded.append({"code": code, "strategy": "b8",
+                                 "blocked_reason": "cross_day_chase",
+                                 "reason": "金叉当日涨幅 >7% 回避追入（261203）"})
+                continue
+            if ma120_break and st.get("avoid_ma120_fresh_break"):
+                excluded.append({"code": code, "strategy": "b8",
+                                 "blocked_reason": "ma120_fresh_break",
+                                 "reason": "代理指数在 MA120 上方刚破位，回避新开仓（261203）"})
+                continue
             if seg_id not in allowed:
                 excluded.append({"code": code, "strategy": "b8",
                                  "reason": f"段 {seg_id or '—'} 不允许 B8 新买"})
                 continue
+            uw_tag = "·水下金叉优先" if r.get("underwater_cross") else ""
             _try_buy("b8", code, r, float(st.get("per_name_weight", 10.0)),
-                     f"B8 执行档（MTD {r.get('mtd_pct')}%）")
+                     f"B8 执行档{uw_tag}（MTD {r.get('mtd_pct')}%）")
 
-    # S1/C 早买（只在 buy_dates 当天定稿的 C 组；过期不追）
+    # S1/C 早买（只在 buy_dates 当天定稿的 C 组；过期不追；261203 优先水下金叉并应用质量过滤）
     st = strategies.get("s1c") or {}
     if st.get("enabled"):
         buy_dates = {str(d) for d in st.get("buy_dates") or []}
         if signal_date in buy_dates:
-            for r in sorted((r for r in rep.get("rows") or [] if r.get("group") == "C"),
-                            key=lambda x: -float(x.get("mtd_pct") or 0)):
-                _try_buy("s1c", str(r.get("code")), r,
-                         float(st.get("per_name_weight", 10.0)), "S1 末 C 组早买")
+            c_rows = [r for r in rep.get("rows") or [] if r.get("group") == "C"]
+            for r in sorted(c_rows, key=lambda x: (
+                    0 if x.get("underwater_cross") else 1,
+                    -float(x.get("mtd_pct") or 0))):
+                code = str(r.get("code"))
+                if _is_cross_day_chase(r, st):
+                    excluded.append({"code": code, "strategy": "s1c",
+                                     "blocked_reason": "cross_day_chase",
+                                     "reason": "金叉当日涨幅 >7% 回避追入（261203）"})
+                    continue
+                if ma120_break and st.get("avoid_ma120_fresh_break"):
+                    excluded.append({"code": code, "strategy": "s1c",
+                                     "blocked_reason": "ma120_fresh_break",
+                                     "reason": "代理指数在 MA120 上方刚破位，回避新开仓（261203）"})
+                    continue
+                uw_tag = "·水下金叉优先" if r.get("underwater_cross") else ""
+                _try_buy("s1c", code, r,
+                         float(st.get("per_name_weight", 10.0)), f"S1 末 C 组早买{uw_tag}")
 
     # D_V1（仅 first_break_today；ST 再半）
     st = strategies.get("d_v1") or {}
@@ -390,6 +468,9 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
     allowed = set(st.get("buy_segments") or [])
     if seg_id not in allowed:
         return {"buys": [], "excluded": [], "warnings": [f"段 {seg_id or '—'} 不允许 B8 新买"]}
+    if _is_ma120_fresh_break(rep) and st.get("avoid_ma120_fresh_break"):
+        return {"buys": [], "excluded": [],
+                "warnings": ["代理指数在 MA120 上方刚破位，回避 B8 盘中试探（261203）"]}
     ratio = float(st.get("probe_ratio", 1.0 / 3.0))
     probe_w = round(float(st.get("per_name_weight", 10.0)) * ratio, 2)
     total = round(sum(float(h.get("weight") or 0.0) for h in held), 2)
@@ -398,8 +479,16 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
     cands = [r for r in (rep.get("rows") or [])
              if r.get("group") == "B" and r.get("b_tier") == "B8"
              and r.get("b_tier_action") == "执行" and not r.get("no_chase")]
-    for r in sorted(cands, key=lambda x: -float(x.get("mtd_pct") or 0)):
+    hold_days = _resolve_hold_days("b8", seg_id, rules)
+    for r in sorted(cands, key=lambda x: (
+            0 if x.get("underwater_cross") else 1,
+            -float(x.get("mtd_pct") or 0))):
         code = str(r.get("code"))
+        if _is_cross_day_chase(r, st):
+            excluded.append({"code": code, "strategy": "b8",
+                             "blocked_reason": "cross_day_chase",
+                             "reason": "金叉当日涨幅 >7% 回避追入（261203）"})
+            continue
         if code in held_codes:
             excluded.append({"code": code, "strategy": "b8",
                              "reason": "已持仓（含今日已试探）"})
@@ -413,15 +502,17 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
                              "reason": f"总仓 {total:.1f}%+{probe_w:.1f}% 超 {cap:.0f}% 上限"})
             continue
         entry_ref = float(r.get("close"))
+        uw_tag = "·水下金叉" if r.get("underwater_cross") else ""
         buys.append({
             "code": code, "name": r.get("name"), "strategy": "b8",
             "weight": probe_w, "probe": True,
-            "reason": f"B8 盘中试探（{ratio:.0%}，MTD {r.get('mtd_pct')}%）",
+            "reason": f"B8 盘中试探{uw_tag}（{ratio:.0%}，MTD {r.get('mtd_pct')}%）",
             "entry_ref": entry_ref,
             "stop": round(entry_ref * (1 + float(st.get("stop_pct", -5.0)) / 100.0), 2),
             "target": None,
             "stop_pct": float(st.get("stop_pct", -5.0)),
             "target_pct": None,
+            "entry_segment": seg_id or None, "hold_days": hold_days,
             "break_level": r.get("break_level"),
             "approx_entry": True,
         })
@@ -434,9 +525,9 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
 
 def build_plan(rep: dict, rules: dict, held: list, month_positions: list,
                execute_trade_date: str, portfolio_label: str,
-               source_report: str) -> dict:
+               source_report: str, trade_dates: list[str] | None = None) -> dict:
     """组装次日调仓计划（纯函数；created_at_bjt 由引擎填）。"""
-    intents = build_intents(rep, rules, held, month_positions)
+    intents = build_intents(rep, rules, held, month_positions, trade_dates=trade_dates)
     sh = semantic_hash(rep)
     plan_id = f"{portfolio_label}|{execute_trade_date}|{sh[:16]}"
     target: dict[str, float] = {}

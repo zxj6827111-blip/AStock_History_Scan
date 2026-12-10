@@ -1,5 +1,6 @@
 {
   "schema": "paper_month_rules_v1",
+  "methodology_version": "261203",
   "month_id": "2026-M11",
   "pillar": "庚子",
   "regime_total_cap": {
@@ -21,8 +22,14 @@
         "S2",
         "S3"
       ],
+      "hold_days_by_segment": {
+        "S2": 5,
+        "S3": 3
+      },
+      "max_cross_day_pct": 7.0,
+      "avoid_ma120_fresh_break": true,
       "stop_pct": -5.0,
-      "_note": "B8 执行档才买（B7/B5/B3 观察带不参与）；MTM>15 no_chase 排除；probe_ratio=盘中 1/3 试探，收盘确认后 PM 计划补满；止损按实际成交价 −5% 锚定（不按信号日收盘）"
+      "_note": "261203：B8 执行档才买（B7/B5/B3 只观察）；排除 MTM>15 no_chase、金叉日 >7% 追入及代理 MA120 刚破位；优先水下金叉；分段持有期 S2=5 / S3=3 快打；probe_ratio=盘中 1/3 试探，收盘确认补满；止损按成交价 −5%"
     },
     "s1c": {
       "enabled": true,
@@ -30,8 +37,11 @@
       "buy_dates": [
         "2026-12-11"
       ],
+      "hold_days": 10,
+      "max_cross_day_pct": 7.0,
+      "avoid_ma120_fresh_break": true,
       "stop_pct": -5.0,
-      "_note": "S1 末（12/11 收盘定稿）从 C 组早买，过期不追"
+      "_note": "S1 末（12/11 收盘定稿）从 C 组早买，过期不追；261203 持有期 x=10、优先水下金叉、回避金叉日 >7% 及 MA120 刚破位"
     },
     "d_v1": {
       "enabled": true,
@@ -57,5 +67,5 @@
   },
   "s5_max_total_weight": 50.0,
   "final_liquidate_date": "2027-01-05",
-  "_note": "段位映射自 survivor_report_v1/config/month_2026-M11.json 的 segments/sell_schedule；新月缺本文件 → 禁止新买并告警"
+  "_note": "段位映射自 survivor_report_v1/config/month_2026-M11.json（261203 口径）；新月缺本文件 → 禁止新买并告警"
 }

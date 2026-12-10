@@ -11,6 +11,7 @@ import json
 import re
 from datetime import datetime
 
+from . import calendar as pcal
 from . import config, store
 
 
@@ -210,10 +211,18 @@ def refresh_public_snapshot() -> dict:
                 "price_source": None, "price_time": None,
                 "reason": j.get("reason") or "", "status": "rejected"})
 
+    try:
+        trade_dates = pcal.load_dates(config.market_sessions_path())
+    except OSError:
+        trade_dates = None
     positions = []
     for p in (sync or {}).get("positions") or []:
         code = str(p.get("code") or "")
         m = metas.get(code) or {}
+        entry_dt = m.get("entry_date")
+        asof_dt = p.get("price_date") or today_str
+        held_days = (pcal.trading_days_held(str(entry_dt), str(asof_dt), trade_dates)
+                     if entry_dt and asof_dt else None)
         positions.append({
             "code": code, "name": p.get("name"), "strategy": m.get("strategy"),
             "weight": float(p.get("weight") or 0.0),
@@ -224,7 +233,10 @@ def refresh_public_snapshot() -> dict:
             "prev_close": p.get("prev_close"), "day_pct": p.get("day_pct"),
             "day_pnl": p.get("day_pnl"), "avg_cost": p.get("avg_cost"),
             "pnl": p.get("pnl"), "pnl_pct": p.get("pnl_pct"),
-            "entry_date": m.get("entry_date"), "entry_ref": m.get("entry_ref"),
+            "entry_date": entry_dt, "entry_ref": m.get("entry_ref"),
+            "entry_segment": m.get("entry_segment"),
+            "hold_days": m.get("hold_days"),
+            "held_days": held_days,
             "approx_entry": bool(m.get("approx_entry")),
             "stop": m.get("stop"), "target": m.get("target")})
     positions.sort(key=lambda x: -x["weight"])

@@ -109,7 +109,7 @@
           `<a class="sv-mini-act" href="/paper?manual=sell&code=${encodeURIComponent(code)}" ` +
           `title="跳转模拟盘预填减仓/清仓（仍须预览并二次确认）">模拟减仓↗</a>`
         );
-      } else if (!pos && r.group === "B" && !r.no_chase) {
+      } else if (!pos && r.group === "B" && !r.no_chase && !r.cross_day_chase) {
         badges.push(
           `<a class="sv-mini-act" href="/paper?manual=buy&code=${encodeURIComponent(code)}" ` +
           `title="跳转模拟盘预填建仓（仍须预览并二次确认）">模拟建仓↗</a>`
@@ -130,11 +130,19 @@
     return `<span class="sv-badge g-${esc(g || "")}">${esc(label)}</span>`;
   }
 
-  /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 作为辅助小字，不在前端重新判定。 */
+  /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 与 261203 全程金叉/水下/金叉日>7% 标记。 */
   function crossCell(r) {
     const cross = r.cross || "—";
     const cls = cross === "金叉" ? " up" : (cross === "死叉" ? " down" : "");
-    return `<td data-label="信号"><span class="sv-cross${cls}">${esc(cross)}</span>` +
+    const tags = [];
+    if (cross === "金叉" && Number(r.cross_streak_days) > 0) {
+      tags.push(`全程 ${Number(r.cross_streak_days)}d`);
+    }
+    if (r.underwater_cross) tags.push("水下优先");
+    if (r.cross_day_chase) tags.push("金叉日>7%回避");
+    if (cross === "金叉" && r.month_full_cross === false) tags.push("月内曾死叉");
+    const tagHtml = tags.length ? ` <span class="sv-mini" style="display:inline">${esc(tags.join(" · "))}</span>` : "";
+    return `<td data-label="信号"><span class="sv-cross${cls}">${esc(cross)}</span>${tagHtml}` +
       `<span class="sv-mini">DIF ${num(r.dif, 3)} / DEA ${num(r.dea, 3)}</span></td>`;
   }
 
@@ -782,13 +790,17 @@
       .map((p) => `<li>${esc(p)}</li>`).join("");
 
     const bAll = rows.filter((r) => r.group === "B");
-    const bExec = bAll.filter((r) => !r.no_chase).length;
+    const bExec = bAll.filter((r) => !r.no_chase && !r.cross_day_chase).length;
     const bNoChase = bAll.filter((r) => r.no_chase).length;
+    const bCrossChase = bAll.filter((r) => !r.no_chase && r.cross_day_chase).length;
     const bWatchN = Array.isArray(rep.b_watch) ? rep.b_watch.length : rows.filter((r) => !!r.b_tier).length;
     $("m-b").innerHTML = `${bExec}<small>只可执行</small>`;
     if ($("m-b-detail")) {
+      const skipParts = [];
+      if (bNoChase) skipParts.push(`${bNoChase} 只 >15% 不追`);
+      if (bCrossChase) skipParts.push(`${bCrossChase} 只金叉日>7% 回避`);
       $("m-b-detail").textContent = bAll.length
-        ? `B8 共 ${bAll.length} 只（含 ${bNoChase} 只 >15% 不追） · B观察带 ${bWatchN} 只`
+        ? `B8 共 ${bAll.length} 只${skipParts.length ? `（含 ${skipParts.join("、")}）` : ""} · B观察带 ${bWatchN} 只`
         : `当前无 B8 · B观察带 ${bWatchN} 只`;
     }
     $("m-watch").innerHTML = `${(c.C ?? 0) + (c["A-other"] ?? 0)}<small>只</small>`;
@@ -805,11 +817,16 @@
 
   function renderIndex(rep) {
     const idx = rep.index_filter || {};
+    const proxy = idx.proxy || null;
     const text = idx.text || "—";
     const regime = idx.regime || "—";
-    const label = regime === "Bear" ? "弱势（Bear）" : (regime === "Bull" ? "强势（Bull）" : regime);
-    setChip($("index-chip"), label, regime === "Bear" ? "warn" : (regime === "Bull" ? "ok" : ""));
-    $("index-stale").classList.toggle("hidden", !/未更新|滞后/.test(text));
+    const label = regime === "Bear" ? "弱势（Bear · 半仓上限）" : (regime === "Bull" ? "强势（Bull）" : regime);
+    if (proxy && proxy.ma120_fresh_break) {
+      setChip($("index-chip"), `${label} · ⚠️ 代理 MA120 刚破位`, "risk");
+    } else {
+      setChip($("index-chip"), label, regime === "Bear" ? "warn" : (regime === "Bull" ? "ok" : ""));
+    }
+    $("index-stale").classList.toggle("hidden", !/未更新|滞后|止于/.test(text));
     $("index-text").textContent = text;
   }
 
@@ -896,11 +913,15 @@
     setEmpty($("b-table"), $("b-empty"), !rows.length,
       S.report ? "当前没有可执行的 B8 股票" : "报告暂不可用");
     const nc = rows.filter((r) => r.no_chase).length;
-    setChip($("b-chip"), nc ? `B8 ${rows.length} 只 · ${nc} 不追` : `B8 ${rows.length} 只`,
+    const cc = rows.filter((r) => !r.no_chase && r.cross_day_chase).length;
+    const skipNotes = [];
+    if (nc) skipNotes.push(`${nc} 不追`);
+    if (cc) skipNotes.push(`${cc} 金叉日>7%回避`);
+    setChip($("b-chip"), skipNotes.length ? `B8 ${rows.length} 只 · ${skipNotes.join(" · ")}` : `B8 ${rows.length} 只`,
       rows.length ? "info" : "");
-    $("modeb-note").textContent = nc
-      ? `仅 B8 执行 · ${nc} 只 MTM>15% 不追`
-      : "仅 B8 执行 · B7/B5/B3 只观察";
+    $("modeb-note").textContent = skipNotes.length
+      ? `仅 B8 执行（${skipNotes.join("，")}）`
+      : "仅 B8 执行 · 优先水下金叉 · B7/B5/B3 只观察";
     $("b-rule").textContent = (rep.current_segment || {}).b_rule || "";
   }
 
@@ -1201,12 +1222,15 @@
   function renderResearch(rep) {
     const rc = rep.research_constants || {};
     const labels = {
+      methodology: "方法论定位", hold_x: "分段持有期 x",
+      full_cross_survival: "全程金叉口径", bear_x16: "Bear x=16 限制",
+      quality_filter: "质量过滤", friction_alpha: "摩擦与 Alpha",
       s2_stats: "S2 统计", s3_stats: "S3 统计",
       b8_stats: "B8 统计", t3_hold: "T3 持有",
       mtm_extreme: "MTM 极值", tier_note: "B 分层",
       d_v1_stats: "D 反转 V1", d_v2_stats: "D 反转 V2",
       d_s3_rebound: "S3 反抽", feishu_brief: "飞书口径",
-      mode_b: "B 模式回测", s6_high: "S6 高点统计",
+      mode_b: "全样本基准", s6_high: "S6 离场",
     };
     $("research-notes").innerHTML = Object.entries(rc).map(([k, v]) =>
       `<p><b>${esc(labels[k] || k)}：</b>${esc(v)}</p>`).join("");

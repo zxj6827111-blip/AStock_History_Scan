@@ -12,6 +12,7 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+from paper_trade import calendar as pcal  # noqa: E402
 from paper_trade import signals  # noqa: E402
 
 
@@ -429,6 +430,118 @@ class TestBuildPlan(unittest.TestCase):
         self.assertEqual(plan["target_weights"], {"000001.SZ": 10.0})
         self.assertEqual(plan["status"], "planned")
         self.assertEqual(plan["segment_id"], "S3")
+
+
+class TestMethodology261203Signals(unittest.TestCase):
+    """261203 模拟盘风控：质量过滤、水下金叉优先、MA120刚破位拦截及分段持有期退出。"""
+
+    def _rules_261203(self):
+        r = make_rules()
+        r["methodology_version"] = "261203"
+        r["strategies"]["b8"].update({
+            "hold_days_by_segment": {"S2": 5, "S3": 3},
+            "max_cross_day_pct": 7.0,
+            "avoid_ma120_fresh_break": True,
+        })
+        r["strategies"]["s1c"].update({
+            "hold_days": 10,
+            "max_cross_day_pct": 7.0,
+            "avoid_ma120_fresh_break": True,
+        })
+        return r
+
+    def test_cross_day_chase_blocks_b8_s1c_and_probe(self):
+        rules = self._rules_261203()
+        b8_bad = row("000001.SZ", group="B", b_tier="B8", action="执行",
+                     mtd=5.0, mtm=9.0, cross_day_chase=True, golden_cross_day_pct=8.2)
+        b8_ok = row("000002.SZ", group="B", b_tier="B8", action="执行",
+                    mtd=4.0, mtm=9.0, cross_day_chase=False, golden_cross_day_pct=2.0)
+        rep = make_report([b8_bad, b8_ok], seg_id="S3")
+        out = signals.build_intents(rep, rules, [], [])
+        self.assertEqual([b["code"] for b in out["buys"]], ["000002.SZ"])
+        self.assertEqual(out["buys"][0]["hold_days"], 3)
+        self.assertEqual(out["buys"][0]["entry_segment"], "S3")
+        self.assertTrue(any(x.get("blocked_reason") == "cross_day_chase"
+                            and x["code"] == "000001.SZ" for x in out["excluded"]))
+
+        intra_rep = make_report([b8_bad, b8_ok], session="INTRADAY", seg_id="S2")
+        intra = signals.build_intraday_intents(intra_rep, rules, [], [])
+        self.assertEqual([b["code"] for b in intra["buys"]], ["000002.SZ"])
+        self.assertEqual(intra["buys"][0]["hold_days"], 5)
+
+        c_bad = row("000003.SZ", group="C", mtd=3.0, mtm=-1.0,
+                    cross_day_chase=True, golden_cross_day_pct=7.5)
+        rep_s1 = make_report([c_bad], asof="2026-11-12", seg_id="S1")
+        out_s1 = signals.build_intents(rep_s1, rules, [], [])
+        self.assertEqual(out_s1["buys"], [])
+        self.assertTrue(any(x.get("blocked_reason") == "cross_day_chase"
+                            for x in out_s1["excluded"]))
+
+    def test_underwater_cross_prioritized_under_cap(self):
+        rules = self._rules_261203()
+        rules["regime_total_cap"]["Bear"] = 10.0  # 只容得下一只
+        above = row("000001.SZ", group="B", b_tier="B8", action="执行",
+                    mtd=12.0, mtm=10.0, underwater_cross=False)
+        under = row("000002.SZ", group="B", b_tier="B8", action="执行",
+                    mtd=6.0, mtm=9.0, underwater_cross=True, dif=-0.05, dea=-0.08)
+        rep = make_report([above, under], seg_id="S3")
+        out = signals.build_intents(rep, rules, [], [])
+        self.assertEqual([b["code"] for b in out["buys"]], ["000002.SZ"])
+
+    def test_ma120_fresh_break_blocks_new_buys_without_touching_holds(self):
+        rules = self._rules_261203()
+        r_b8 = row("000001.SZ", group="B", b_tier="B8", action="执行", mtd=6.0, mtm=9.0)
+        r_hold = row("601006.SH", group="D", close=10.0, month_open=10.2)
+        rep = make_report([r_b8, r_hold], seg_id="S3")
+        rep["index_filter"]["proxy"] = {"proxy_regime": "Down_AboveMA120",
+                                        "ma120_fresh_break": True}
+        out = signals.build_intents(
+            rep, rules,
+            [held("601006.SH", strategy="d_v1", weight=5.0, stop=9.4, target=10.4)], [])
+        self.assertEqual(out["buys"], [])
+        self.assertEqual(out["exits"], [])
+        self.assertEqual(len(out["holds"]), 1)
+        self.assertTrue(any(x.get("blocked_reason") == "ma120_fresh_break"
+                            for x in out["excluded"]))
+        intra = signals.build_intraday_intents(rep, rules, [], [])
+        self.assertEqual(intra["buys"], [])
+
+    def test_hold_days_expiry_only_for_tagged_main_strategies(self):
+        rules = self._rules_261203()
+        rules["final_liquidate_date"] = "2027-01-05"
+        dates = [f"2026-12-{d:02d}" for d in (8, 9, 10, 11, 14, 15, 16, 17, 18, 21, 22)]
+        rows_list = [
+            row("000001.SZ", group="B", b_tier="B8", action="执行", close=10.5, month_open=10.0, mtd=5.0, mtm=9.0),
+            row("000002.SZ", group="A-other", close=10.5, month_open=10.0, mtd=5.0, mtm=2.0),
+            row("000003.SZ", group="D", close=10.0, month_open=10.2),  # d_v1 持仓不应受持有期影响
+            row("000004.SZ", group="A-other", close=10.5, month_open=10.0),  # 旧仓无 hold_days 不应误平
+        ]
+        # S3 B8（hold_days=3）：2026-12-14 入场，12-15 为第 2 天持有，12-16 为第 3 天到期退出
+        h_b8 = {**held("000001.SZ", strategy="b8", entry_date="2026-12-14"),
+                "entry_segment": "S3", "hold_days": 3}
+        # S1 C（hold_days=10）：2026-12-11 入场，到 12-16 共 4 个交易日，继续持有
+        h_s1 = {**held("000002.SZ", strategy="s1c", entry_date="2026-12-11"),
+                "entry_segment": "S1", "hold_days": 10}
+        h_dv1 = held("000003.SZ", strategy="d_v1", weight=5.0, stop=9.5, target=10.5,
+                     entry_date="2026-12-08")
+        h_legacy = held("000004.SZ", strategy="b8", entry_date="2026-12-08")
+
+        rep_d2 = make_report(rows_list, asof="2026-12-15", seg_id="S4")
+        out_d2 = signals.build_intents(rep_d2, rules, [h_b8, h_s1, h_dv1, h_legacy], [], trade_dates=dates)
+        self.assertEqual(out_d2["exits"], [])
+
+        rep_d3 = make_report(rows_list, asof="2026-12-16", seg_id="S4")
+        out_d3 = signals.build_intents(rep_d3, rules, [h_b8, h_s1, h_dv1, h_legacy], [], trade_dates=dates)
+        self.assertEqual([e["code"] for e in out_d3["exits"]], ["000001.SZ"])
+        self.assertIn("持有期到期", out_d3["exits"][0]["reason"])
+        self.assertEqual({h["code"] for h in out_d3["holds"]}, {"000002.SZ", "000003.SZ", "000004.SZ"})
+
+    def test_trading_days_held_with_calendar_and_weekday_fallback(self):
+        dates = ["2026-12-10", "2026-12-11", "2026-12-14"]
+        self.assertEqual(pcal.trading_days_held("2026-12-10", "2026-12-10", dates), 1)
+        self.assertEqual(pcal.trading_days_held("2026-12-10", "2026-12-14", dates), 3)
+        # 超出日历的部分按工作日顺延估算（12-15 周二、12-16 周三）
+        self.assertEqual(pcal.trading_days_held("2026-12-10", "2026-12-16", dates), 5)
 
 
 if __name__ == "__main__":
