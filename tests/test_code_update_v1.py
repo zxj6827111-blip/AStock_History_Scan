@@ -291,6 +291,96 @@ class CodeUpdateTest(unittest.TestCase):
         self.assertFalse(st["available"])
         self.assertIn("客户机更新说明", st["reason"])
 
+    def test_progress_stages_updated_and_current(self):
+        """代码更新应返回结构化 progress 阶段与百分比（updated 全成 done；current 时 merge 跳过）。"""
+        self.fake.behind_raw = "2"
+        st = self._run()
+        self.assertEqual(st["last_result"], "updated")
+        prog = st.get("progress")
+        self.assertIsInstance(prog, dict)
+        self.assertEqual(prog["percent"], 100)
+        self.assertEqual(prog["stage"], "done")
+        self.assertIsInstance(prog["elapsed_s"], float)
+        by_key = {s["key"]: s["status"] for s in prog["stages"]}
+        self.assertEqual(by_key, {
+            "fetch": "done",
+            "check": "done",
+            "merge": "done",
+            "finalize": "done",
+        })
+
+        # 无新提交时：merge 标 skipped，整体仍推进到 100%
+        self.fake.behind_raw = "0"
+        st2 = self._run()
+        self.assertEqual(st2["last_result"], "current")
+        prog2 = st2.get("progress")
+        self.assertEqual(prog2["percent"], 100)
+        by_key2 = {s["key"]: s["status"] for s in prog2["stages"]}
+        self.assertEqual(by_key2, {
+            "fetch": "done",
+            "check": "done",
+            "merge": "skipped",
+            "finalize": "done",
+        })
+
+    def test_progress_stage_marks_failed_on_error(self):
+        """fetch 或 merge 失败时，对应阶段必须标 failed 且进度停在 100% 之前。"""
+        self.fake.fetch_fail = True
+        st = self._run()
+        self.assertEqual(st["last_result"], "failed")
+        prog = st.get("progress")
+        self.assertIsNotNone(prog)
+        self.assertLess(prog["percent"], 100)
+        by_key = {s["key"]: s["status"] for s in prog["stages"]}
+        self.assertEqual(by_key["fetch"], "failed")
+
+        # fetch 成功但 merge 失败：merge 阶段标 failed
+        self.fake.fetch_fail = False
+        self.fake.behind_raw = "1"
+        self.fake.merge_fail = "fatal: Not possible to fast-forward, aborting."
+        st2 = self._run()
+        self.assertEqual(st2["last_result"], "failed")
+        prog2 = st2.get("progress")
+        self.assertLess(prog2["percent"], 100)
+        by_key2 = {s["key"]: s["status"] for s in prog2["stages"]}
+        self.assertEqual(by_key2["fetch"], "done")
+        self.assertEqual(by_key2["check"], "done")
+        self.assertEqual(by_key2["merge"], "failed")
+
+    def test_timeout_releases_fetch_lock_and_raises_git_error(self):
+        """真实子进程超时必须清理进程树、快速返回 GitError，且不阻塞后续 _FETCH_LOCK。"""
+        CU.set_root(self.repo, git_runner=None, query_root=self.pkgroot,
+                    running_head=self.fake.head)
+        orig_popen = CU.subprocess.Popen
+
+        def slow_popen(*_a, **_kw):
+            return orig_popen(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+
+        CU.subprocess.Popen = slow_popen
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(CU.GitError) as ctx:
+                CU._run_git(["fetch", "origin", "main"], timeout=0.25)
+            elapsed = time.monotonic() - t0
+            self.assertIn("超过", str(ctx.exception))
+            self.assertLess(elapsed, 3.0)
+            # 确认 _FETCH_LOCK 未被锁死，后续可以正常获取与释放
+            acquired = CU._FETCH_LOCK.acquire(timeout=0.5)
+            self.assertTrue(acquired)
+            if acquired:
+                CU._FETCH_LOCK.release()
+        finally:
+            CU.subprocess.Popen = orig_popen
+            CU.set_root(self.repo, git_runner=self.fake, query_root=self.pkgroot,
+                        running_head=self.fake.head)
+
 
 class RealGitRoundtripTest(unittest.TestCase):
     """真本地 git 往返：bare origin + clone + push 新提交，全程不联网。"""
@@ -414,20 +504,37 @@ class CodeUpdateFrontendContractTest(unittest.TestCase):
         static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
         app_js = (static_dir / "app.js").read_text(encoding="utf-8")
         index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+        style_css = (static_dir / "style.css").read_text(encoding="utf-8")
 
         self.assertIn("fetch_ok === false", app_js)
         self.assertIn("detect_error", app_js)
         self.assertIn("CODEUP.fetchPromise", app_js)
         self.assertNotIn("if (CODEUP.fetching) return Promise.resolve();", app_js)
         self.assertIn("e.payload.message || e.payload.error", app_js)
+        self.assertIn("setPanelProgress", app_js)
+        self.assertIn("renderCodeStages", app_js)
+        self.assertIn("AbortController", app_js)
         fn_start = app_js.index("function showCodePanel(")
         fn_end = app_js.index("function stopCodePolling(", fn_start)
         self.assertIn("classList.add('hidden')", app_js[fn_start:fn_end])
-        init_start = app_js.index("function initDbStatusUi(")
-        init_end = app_js.index("function debounce(", init_start)
-        self.assertIn("syncVersionBadge();", app_js[init_start:init_end])
+        init_ui_start = app_js.index("function initDbStatusUi(")
+        init_ui_end = app_js.index("function debounce(", init_ui_start)
+        self.assertIn("syncVersionBadge();", app_js[init_ui_start:init_ui_end])
+        # init() 内应在 switchDataset 前就先绑好版本号点击事件
+        main_init_start = app_js.index("async function init(")
+        main_init_end = app_js.index("function initAuthUi(", main_init_start)
+        main_init_body = app_js[main_init_start:main_init_end]
+        self.assertLess(main_init_body.index("syncVersionBadge()"),
+                        main_init_body.index("await switchDataset("))
         self.assertIn("BOOT_CHECK_UPDATE", app_js)
-        self.assertIn("/static/app.js?v=1.9.8", index_html)
+        self.assertIn('id="upd-progress"', index_html)
+        self.assertIn('id="upd-pbar-fill"', index_html)
+        self.assertIn("/static/style.css?v=1.5.1", index_html)
+        self.assertIn("/static/app.js?v=1.9.9", index_html)
+        self.assertIn(".upd-progress", style_css)
+        self.assertIn(".upd-pbar-fill", style_css)
+        self.assertIn("upd-indeterminate", style_css)
+        self.assertRegex(style_css, r"\.upd-panel\s*\{[^}]*z-index:\s*130\s*;")
         nav_js = (static_dir / "nav_shell.js").read_text(encoding="utf-8")
         self.assertIn("check_update=1", nav_js)
         self.assertIn("/api/code_update/status", nav_js)

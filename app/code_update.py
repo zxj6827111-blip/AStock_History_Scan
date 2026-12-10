@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -59,6 +60,28 @@ def _clean_err(raw: str) -> str:
 _GIT_RUNNER: Callable[[list[str]], tuple[int, str, str]] | None = None
 
 
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """超时或异常时杀掉 git 及其子进程（如 git-remote-https/ssh），防止继续占用管道把锁卡死。"""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _run_git(args: list[str], timeout: float = FETCH_TIMEOUT_SECONDS) -> str:
     """跑一条 git 命令，返回 stdout（strip 后）。失败抛 GitError。"""
     if _GIT_RUNNER is not None:  # 测试：假 git 记录 argv、按剧本回话
@@ -70,20 +93,46 @@ def _run_git(args: list[str], timeout: float = FETCH_TIMEOUT_SECONDS) -> str:
     env["PYTHONUTF8"] = "1"            # Windows 控制台默认 cp936，强制子进程说 UTF-8
     env["PYTHONIOENCODING"] = "utf-8"
     env["GIT_TERMINAL_PROMPT"] = "0"   # 绝不卡在交互输凭据：缺凭据要快速失败，不能挂住 HTTP 线程
-    # SSH 认证失败同样要立刻报错；客户机自己配了 GIT_SSH_COMMAND 就尊重它的。
-    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+    # SSH 认证失败同样要立刻报错；HTTP 限速低到几乎卡死时提前中断，避免占死 _FETCH_LOCK。
+    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=15")
+    env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+    env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "20")
     cmd = ["git", "-C", str(REPO_DIR)] + args
+    popen_kw: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kw["start_new_session"] = True
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, env=env)
+        proc = subprocess.Popen(cmd, **popen_kw)
     except FileNotFoundError:
         raise GitError("本机没有 git 命令，请按《客户机更新说明》联系开发方")
+    try:
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        try:
+            proc.communicate(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         raise GitError(f"git {args[0]} 超过 {int(timeout)} 秒没有结束，已停止等待")
     if proc.returncode != 0:
-        raise GitError(_clean_err(proc.stderr or proc.stdout
+        raise GitError(_clean_err(err or out
                                   or f"git {' '.join(args)} 退出码 {proc.returncode}"))
-    return (proc.stdout or "").strip()
+    return (out or "").strip()
 
 
 def _head_at_import() -> str | None:
@@ -103,6 +152,13 @@ _CACHE: dict | None = None   # 上一次完整检测的结果（fetch + 盘点�
 _CACHE_AT = 0.0              # epoch 秒
 _UNAVAILABLE_REASON: str | None = None
 _LAST: dict = {"result": None, "message": None, "finished_at_bjt": None}
+_PROGRESS_STAGES = (
+    ("fetch", "连接 GitHub 拉取远端"),
+    ("check", "比对本地与远端版本"),
+    ("merge", "合并最新代码（--ff-only）"),
+    ("finalize", "同步说明并刷新状态"),
+)
+_PROGRESS: dict | None = None
 
 
 def _now_bjt() -> datetime:
@@ -119,9 +175,122 @@ def _set_last(result: str, message: str) -> None:
                       "finished_at_bjt": _iso(_now_bjt())})
 
 
+def _init_progress() -> None:
+    """初始化一轮代码更新的结构化阶段进度，供前端进度条与分阶段状态渲染。"""
+    global _PROGRESS
+    now_mono = time.monotonic()
+    stages = []
+    for idx, (key, label) in enumerate(_PROGRESS_STAGES):
+        stages.append({
+            "key": key,
+            "label": label,
+            "status": "running" if idx == 0 else "pending",
+            "duration_s": None,
+            "note": None,
+            "_started_mono": now_mono if idx == 0 else None,
+        })
+    with _STATE:
+        _PROGRESS = {
+            "stage": "fetch",
+            "percent": 10,
+            "started_at_bjt": _iso(_now_bjt()),
+            "_started_mono": now_mono,
+            "_finished_mono": None,
+            "stages": stages,
+        }
+
+
+def _update_stage(key: str, status: str, percent: int | None = None,
+                  note: str | None = None) -> None:
+    """推进某个更新阶段的状态与耗时；缺失时不抛异常。"""
+    now_mono = time.monotonic()
+    with _STATE:
+        if not _PROGRESS:
+            return
+        if percent is not None:
+            _PROGRESS["percent"] = max(0, min(100, int(percent)))
+        if status == "running":
+            _PROGRESS["stage"] = key
+        for stg in _PROGRESS["stages"]:
+            if stg["key"] != key:
+                continue
+            stg["status"] = status
+            if note is not None:
+                stg["note"] = note
+            if status == "running":
+                if stg["_started_mono"] is None:
+                    stg["_started_mono"] = now_mono
+                stg["duration_s"] = None
+            elif status in ("done", "failed", "skipped"):
+                started = stg["_started_mono"]
+                stg["duration_s"] = (
+                    round(max(0.0, now_mono - started), 1)
+                    if started is not None else 0.0
+                )
+            break
+
+
+def _finish_progress(result: str, fail_stage: str | None = None,
+                     fail_note: str | None = None) -> None:
+    """收敛整轮更新进度：失败停留在当前阶段并记原因，成功推进到 100%。"""
+    now_mono = time.monotonic()
+    with _STATE:
+        if not _PROGRESS:
+            return
+        _PROGRESS["_finished_mono"] = now_mono
+        if result == "failed":
+            target = None
+            if fail_stage:
+                target = next((s for s in _PROGRESS["stages"] if s["key"] == fail_stage), None)
+            if target is None:
+                target = next((s for s in _PROGRESS["stages"] if s["status"] == "running"), None)
+            if target is None:
+                target = next((s for s in _PROGRESS["stages"] if s["status"] == "pending"), None)
+            if target is not None:
+                target["status"] = "failed"
+                started = target["_started_mono"]
+                target["duration_s"] = (
+                    round(max(0.0, now_mono - started), 1)
+                    if started is not None else 0.0
+                )
+                if fail_note:
+                    target["note"] = fail_note
+                _PROGRESS["stage"] = target["key"]
+        else:
+            _PROGRESS["percent"] = 100
+            _PROGRESS["stage"] = "done"
+
+
+def _snapshot_progress() -> dict | None:
+    """导出不含内部单下划线计时键的进度快照。"""
+    now_mono = time.monotonic()
+    with _STATE:
+        if not _PROGRESS:
+            return None
+        end_mono = _PROGRESS["_finished_mono"] or now_mono
+        elapsed_s = round(max(0.0, end_mono - _PROGRESS["_started_mono"]), 1)
+        stages = [
+            {
+                "key": s["key"],
+                "label": s["label"],
+                "status": s["status"],
+                "duration_s": s["duration_s"],
+                "note": s["note"],
+            }
+            for s in _PROGRESS["stages"]
+        ]
+        return {
+            "stage": _PROGRESS["stage"],
+            "percent": _PROGRESS["percent"],
+            "started_at_bjt": _PROGRESS["started_at_bjt"],
+            "elapsed_s": elapsed_s,
+            "stages": stages,
+        }
+
+
 def set_root(repo_dir=None, git_runner=None, query_root=None, running_head=_KEEP) -> dict:
     """把仓库根/查询包根指到别处（仅自测）：临时目录里放假 git，绝不碰生产仓库。"""
-    global REPO_DIR, ROOT, _GIT_RUNNER, _UPDATING, _CACHE, _CACHE_AT, _UNAVAILABLE_REASON, RUNNING_HEAD
+    global REPO_DIR, ROOT, _GIT_RUNNER, _UPDATING, _CACHE, _CACHE_AT, _UNAVAILABLE_REASON, RUNNING_HEAD, _PROGRESS
     if repo_dir is not None:
         REPO_DIR = Path(repo_dir).resolve()
     if query_root is not None:
@@ -131,6 +300,7 @@ def set_root(repo_dir=None, git_runner=None, query_root=None, running_head=_KEEP
         _UPDATING = False
         _CACHE, _CACHE_AT = None, 0.0
         _LAST.update({"result": None, "message": None, "finished_at_bjt": None})
+        _PROGRESS = None
     _UNAVAILABLE_REASON = None
     if running_head is not _KEEP:
         RUNNING_HEAD = running_head
@@ -216,6 +386,7 @@ def status(force: bool = False) -> dict:
         "checked_at_bjt": None, "detect_error": None,
         "last_result": last["result"], "last_message": last["message"],
         "last_finished_bjt": last["finished_at_bjt"],
+        "progress": _snapshot_progress(),
     }
     if not st["available"]:
         return st
@@ -293,21 +464,43 @@ def _worker() -> None:
     new_cache: dict | None = None
     fetched = False
     behind: int | None = None
+    current_stage = "fetch"
     try:
         with _FETCH_LOCK:  # 与 status() 的检测串行；merge 期间页面轮询看到 updating=True 不会来抢
+            current_stage = "fetch"
+            _update_stage("fetch", "running", percent=18)
             _run_git(["fetch", "origin", "main"])
             fetched = True
+            _update_stage("fetch", "done", percent=45)
+
+            current_stage = "check"
+            _update_stage("check", "running", percent=50)
             raw = _run_git(["rev-list", "--count", "HEAD..origin/main"])
             behind = int(raw) if raw.isdigit() else 0
+            _update_stage(
+                "check",
+                "done",
+                percent=60,
+                note=f"发现 {behind} 个新提交" if behind > 0 else "已是最新",
+            )
+
             local_head = None
+            current_stage = "merge"
             if behind <= 0:
                 result, message = "current", "已是最新，无需更新"
+                _update_stage("merge", "skipped", percent=80, note="无需合并")
             else:
+                _update_stage("merge", "running", percent=68)
                 _run_git(["merge", "--ff-only", "origin/main"],
                          timeout=MERGE_TIMEOUT_SECONDS)
                 local_head = _run_git(["rev-parse", "--short", "HEAD"])
                 result = "updated"
                 message = f"代码已更新到 {local_head}（前进了 {behind} 个提交）"
+                _update_stage("merge", "done", percent=88, note=f"已合入 {local_head}")
+
+            current_stage = "finalize"
+            _update_stage("finalize", "running", percent=92)
+            if result == "updated":
                 _sync_doc()
                 behind = 0
             remote_head = None
@@ -331,11 +524,15 @@ def _worker() -> None:
                 "checked_at_bjt": _iso(_now_bjt()),
                 "detect_error": None,
             }
+            _update_stage("finalize", "done", percent=100)
+            _finish_progress(result)
     except GitError as exc:
         result, message = "failed", str(exc)
+        _finish_progress("failed", fail_stage=current_stage, fail_note=message[:120])
         new_cache = _failed_worker_cache(fetched, behind, message)
     except Exception as exc:  # noqa: BLE001 —— 按钮面绝不能把异常抛给请求线程
         result, message = "failed", f"更新异常：{type(exc).__name__}"
+        _finish_progress("failed", fail_stage=current_stage, fail_note=message[:120])
         new_cache = _failed_worker_cache(fetched, behind, message)
     finally:
         with _STATE:
@@ -374,6 +571,7 @@ def start_update() -> tuple[str, dict]:
             return "ALREADY_RUNNING", {"error": "ALREADY_RUNNING",
                                        "message": "已有一轮代码更新在跑，请稍候"}
         _UPDATING = True
+    _init_progress()
     _set_last("running", "正在拉取最新代码…")
     threading.Thread(target=_worker, name="code-update", daemon=True).start()
     return "STARTED", {"started": True, "started_at_bjt": _iso(_now_bjt())}

@@ -7474,11 +7474,82 @@ async function submitStart() {
 }
 
 /* ---------------- 进度面板与轮询 ---------------- */
+const CODE_TIMEOUT_MS = 40000;
+const UPD_TIMER = { id: null, startedAt: 0 };
+
+function stopPanelElapsed() {
+  if (UPD_TIMER.id) {
+    clearInterval(UPD_TIMER.id);
+    UPD_TIMER.id = null;
+  }
+}
+
+function setPanelProgress(opts) {
+  const wrap = $('#upd-progress');
+  if (!wrap) return;
+  if (!opts || opts.show === false) {
+    stopPanelElapsed();
+    UPD_TIMER.startedAt = 0;
+    wrap.classList.add('hidden');
+    const lbl = $('#upd-pbar-label'); if (lbl) lbl.textContent = '';
+    const elp = $('#upd-pbar-elapsed'); if (elp) elp.textContent = '';
+    return;
+  }
+  wrap.classList.remove('hidden');
+  const track = wrap.querySelector('.upd-pbar-track');
+  const fill = $('#upd-pbar-fill');
+  const lbl = $('#upd-pbar-label');
+  const elp = $('#upd-pbar-elapsed');
+  if (fill) {
+    fill.className = 'upd-pbar-fill';
+    if (opts.indeterminate) {
+      fill.classList.add('is-indeterminate');
+      fill.style.width = '';
+      if (track) track.removeAttribute('aria-valuenow');
+    } else {
+      const pctVal = Math.max(0, Math.min(100, Math.round(Number(opts.percent) || 0)));
+      fill.style.width = pctVal + '%';
+      if (track) track.setAttribute('aria-valuenow', String(pctVal));
+    }
+    if (opts.cls) fill.classList.add(opts.cls);
+  }
+  if (lbl) lbl.textContent = opts.label || '';
+  if (opts.elapsedText != null) {
+    stopPanelElapsed();
+    if (elp) elp.textContent = opts.elapsedText;
+    return;
+  }
+  if (opts.running) {
+    if (opts.startedAt) UPD_TIMER.startedAt = opts.startedAt;
+    else if (!UPD_TIMER.startedAt) UPD_TIMER.startedAt = Date.now();
+    const tick = () => {
+      if (!elp) return;
+      const sec = Math.max(0, Math.floor((Date.now() - UPD_TIMER.startedAt) / 1000));
+      elp.textContent = '已耗时 ' + sec + 's';
+    };
+    tick();
+    if (!UPD_TIMER.id) UPD_TIMER.id = setInterval(tick, 500);
+  } else {
+    stopPanelElapsed();
+    if (elp) {
+      if (UPD_TIMER.startedAt > 0) {
+        const sec = Math.max(0, (Date.now() - UPD_TIMER.startedAt) / 1000);
+        elp.textContent = '耗时 ' + sec.toFixed(1) + 's';
+      } else {
+        elp.textContent = '';
+      }
+    }
+    UPD_TIMER.startedAt = 0;
+  }
+}
+
 function openPanel() {
   const p = $('#upd-panel');
   if (p) p.classList.remove('hidden');
 }
 function closePanel() {
+  stopPanelElapsed();
+  UPD_TIMER.startedAt = 0;
   const p = $('#upd-panel');
   if (p) p.classList.add('hidden');
 }
@@ -7493,6 +7564,7 @@ function panelStatus(text, cls) {
 }
 
 function renderPanel(j) {
+  setPanelProgress(null);
   const stEl = $('#upd-panel-status'), sgEl = $('#upd-stages'), logEl = $('#upd-log');
   if (!stEl || !sgEl || !logEl) return;
   const d = normState(j) || {};
@@ -7655,6 +7727,11 @@ function showDailyPanel(text, cls) {
   setPanelTitle('数据更新');
   const sg = $('#upd-stages'); if (sg) { sg.innerHTML = ''; sg.classList.add('hidden'); }
   const log = $('#upd-log'); if (log) { log.textContent = ''; log.classList.add('hidden'); }
+  if (!cls && (DAILY.running || /正在/.test(String(text || '')))) {
+    setPanelProgress({ show: true, indeterminate: true, running: true, label: '正在检查或更新当日数据…' });
+  } else {
+    setPanelProgress(null);
+  }
   panelStatus(text, cls);
   openPanel();
 }
@@ -7733,7 +7810,10 @@ function runDailyUpdate() {
 /* ---------------- 客户机代码更新（版本号徽章，2026-11-19） ----------------
  * 徽章自动识别 GitHub 上的新代码：有新版时点亮，点击即在后台 git pull --ff-only。
  * 服务不中断、不自动重启：拉完面板提示人用桌面脚本手动关闭再开启，新代码才生效。 */
-const CODEUP = { st: null, running: false, polling: null, fetchPromise: null, fetchForce: false, pollFails: 0, apiDown: false };
+const CODEUP = {
+  st: null, running: false, checking: false, polling: null,
+  fetchPromise: null, fetchForce: false, pollFails: 0, apiDown: false, lastTimeout: false
+};
 const UI_VERSION_TEXT = (($('#ui-version') || {}).textContent || '').trim();
 const V_BADGE_CLS = 'text-[10px] font-mono border px-1.5 py-0.5 rounded whitespace-nowrap cursor-pointer transition-colors ';
 const V_CLS = {
@@ -7774,32 +7854,76 @@ function syncVersionBadge() {
   const st = CODEUP.st;
   const why = codeBlockedReason(st);
   const updating = CODEUP.running || !!(st && st.updating);
+  const checking = !updating && CODEUP.checking;
   let cls = V_CLS.idle, suffix = '';
-  if (st && st.available && st.role !== 'publisher') {
-    if (updating) { suffix = ' ·更新中'; cls = V_CLS.busy; }
-    else if (st.restarting_needed) { suffix = ' ·待重启生效'; cls = V_CLS.busy; }
+  if (updating) {
+    suffix = ' ·更新中';
+    cls = V_CLS.busy;
+  } else if (checking) {
+    suffix = ' ·检查中';
+    cls = V_CLS.busy;
+  } else if (st && st.available && st.role !== 'publisher') {
+    if (st.restarting_needed) { suffix = ' ·待重启生效'; cls = V_CLS.busy; }
     else if ((st.behind || 0) > 0) { suffix = ' ·有新版'; cls = V_CLS.fresh; }
     else if (st.dirty) { cls = V_CLS.dirty; }
   }
   b.textContent = UI_VERSION_TEXT + suffix;
   b.className = V_BADGE_CLS + cls;
-  b.title = why
-    || (updating ? '正在后台拉取最新代码，请稍候'
-    : (st && st.restarting_needed)
+  b.title = updating
+    ? '正在后台拉取最新代码，请稍候'
+    : checking
+      ? '正在连接 GitHub 检查最新版本，请稍候'
+    : (why
+    || ((st && st.restarting_needed)
       ? '代码已更新，待重启生效：请用桌面的关闭脚本停止程序，再用开启脚本重新打开'
     : (st && (st.behind || 0) > 0)
       ? 'GitHub 有新版本：' + String(st.remote_subject || '').slice(0, 60) +
         '。点击立即更新（更新完需手动重启生效）'
     : (st && st.fetch_ok === false)
       ? '上次检查 GitHub 更新失败' + (st.detect_error ? '：' + st.detect_error : '') + '。点击重试'
-    : '程序版本。点击可检查 GitHub 上有没有新代码');
+    : '程序版本。点击可检查 GitHub 上有没有新代码'));
   b.onclick = () => { runCodeUpdate(); };
 }
 
-function showCodePanel(text, cls) {
+function renderCodeStages(stages) {
+  const sg = $('#upd-stages');
+  if (!sg) return;
+  const list = Array.isArray(stages) ? stages : [];
+  sg.innerHTML = '';
+  sg.classList.toggle('hidden', list.length === 0);
+  const statMap = {
+    done: ['done', '已完成'],
+    skipped: ['done', '已跳过'],
+    running: ['run', '进行中…'],
+    failed: ['bad', '失败'],
+    pending: ['', '等待中'],
+  };
+  list.forEach((x) => {
+    const rawStat = String((x && x.status) || 'pending').toLowerCase();
+    const pair = statMap[rawStat] || statMap.pending;
+    const row = el('div', 'upd-stage' + (pair[0] ? ' ' + pair[0] : ''));
+    const durTxt = (x && typeof x.duration_s === 'number') ? x.duration_s.toFixed(1) + 's' : '';
+    const noteHtml = (x && x.note) ? '<span class="s-note">' + esc(x.note) + '</span>' : '';
+    row.innerHTML = '<span class="s-node">' + esc((x && (x.label || x.node || x.key)) || '—') + '</span>' +
+      '<span class="s-stat">' + esc(pair[1]) + '</span>' +
+      '<span class="s-dur">' + esc(durTxt) + '</span>' + noteHtml;
+    sg.appendChild(row);
+  });
+}
+
+function showCodePanel(text, cls, opts) {
   setPanelTitle('程序更新');
-  const sg = $('#upd-stages'); if (sg) { sg.innerHTML = ''; sg.classList.add('hidden'); }
+  const sg = $('#upd-stages');
+  if (sg) {
+    if (opts && Array.isArray(opts.stages) && opts.stages.length) {
+      renderCodeStages(opts.stages);
+    } else {
+      sg.innerHTML = '';
+      sg.classList.add('hidden');
+    }
+  }
   const log = $('#upd-log'); if (log) { log.textContent = ''; log.classList.add('hidden'); }
+  setPanelProgress(opts && opts.progress ? opts.progress : null);
   panelStatus(text, cls);
   openPanel();
 }
@@ -7808,39 +7932,145 @@ function stopCodePolling() {
   if (CODEUP.polling) { clearInterval(CODEUP.polling); CODEUP.polling = null; }
 }
 
+async function fetchCodeStatusJson(wantForce) {
+  const qs = 'dataset=' + encodeURIComponent(S.dataset) + (wantForce ? '&force=1' : '');
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), CODE_TIMEOUT_MS) : null;
+  try {
+    const r = await fetch('/api/code_update/status?' + qs, ctrl ? { signal: ctrl.signal } : undefined);
+    if (r.status === 401) {
+      window.location.href = '/login?redirect=' + encodeURIComponent(window.location.pathname + window.location.search);
+      return new Promise(() => {});
+    }
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return j;
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      const err = new Error('连接 GitHub 检查超时');
+      err.isTimeout = true;
+      throw err;
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function progressViewFromStatus(st, fallbackRunning) {
+  const p = st && st.progress;
+  if (p && typeof p === 'object') {
+    const stages = Array.isArray(p.stages) ? p.stages : [];
+    const active = stages.find((s) => s.status === 'running');
+    const failed = stages.find((s) => s.status === 'failed');
+    const pctVal = Math.max(0, Math.min(100, Math.round(Number(p.percent) || 0)));
+    const isFailed = !fallbackRunning && String((st && st.last_result) || '') === 'failed';
+    let label = '正在处理代码更新…';
+    let cls = '';
+    if (fallbackRunning) {
+      label = (active ? active.label : '正在拉取最新代码') + '（' + pctVal + '%）';
+    } else if (isFailed) {
+      cls = 'is-bad';
+      label = failed ? (failed.label + '失败') : '代码更新失败';
+    } else {
+      cls = 'is-ok';
+      label = String((st && st.last_result) || '') === 'current'
+        ? '检查完成 · 已是最新版本'
+        : '代码更新完成（100%）';
+    }
+    const elapsedText = (!fallbackRunning && typeof p.elapsed_s === 'number')
+      ? ('耗时 ' + p.elapsed_s.toFixed(1) + 's')
+      : undefined;
+    const startedAt = (fallbackRunning && !UPD_TIMER.startedAt && typeof p.elapsed_s === 'number')
+      ? (Date.now() - Math.round(p.elapsed_s * 1000))
+      : undefined;
+    return {
+      stages,
+      progress: {
+        show: true,
+        indeterminate: false,
+        percent: pctVal,
+        cls,
+        label,
+        running: !!fallbackRunning,
+        ...(startedAt ? { startedAt } : {}),
+        ...(elapsedText !== undefined ? { elapsedText } : {}),
+      },
+    };
+  }
+  if (fallbackRunning || (st && st.updating)) {
+    return {
+      stages: [{ label: '正在后台拉取并合并最新代码', status: 'running' }],
+      progress: {
+        show: true,
+        indeterminate: true,
+        running: true,
+        label: '正在拉取最新代码（后端未上报细分进度）…',
+      },
+    };
+  }
+  const isBad = !!(st && String(st.last_result || '') === 'failed');
+  return {
+    stages: [{ label: isBad ? '代码更新失败' : '代码更新检查完成', status: isBad ? 'failed' : 'done' }],
+    progress: {
+      show: true,
+      indeterminate: false,
+      percent: 100,
+      cls: isBad ? 'is-bad' : 'is-ok',
+      running: false,
+      label: isBad ? '更新失败' : '更新完成',
+    },
+  };
+}
+
 function refreshCodeStatus(force) {
   const wantForce = !!force;
+  if (wantForce) {
+    CODEUP.checking = true;
+    CODEUP.lastTimeout = false;
+    syncVersionBadge();
+  }
   if (CODEUP.fetchPromise) {
     if (!wantForce || CODEUP.fetchForce) return CODEUP.fetchPromise;
     return CODEUP.fetchPromise.then(() => refreshCodeStatus(true));
   }
   CODEUP.fetchForce = wantForce;
-  const p = get('/api/code_update/status', wantForce ? { force: '1' } : undefined).then((st) => {
+  const p = fetchCodeStatusJson(wantForce).then((st) => {
     /* 老服务对未知接口会回 200 + {error:...}：那是「接口没加载」，不能说成「不是 git 安装」。 */
     if (!st || typeof st.available !== 'boolean' || st.error) {
       CODEUP.st = null;
       CODEUP.apiDown = true;
+      CODEUP.lastTimeout = false;
       CODEUP.running = false;
       syncVersionBadge();
       return null;
     }
     CODEUP.st = st;
     CODEUP.apiDown = false;
+    CODEUP.lastTimeout = false;
     CODEUP.running = !!(st && st.updating);
     syncVersionBadge();
     if (CODEUP.running && !CODEUP.polling) startCodePolling();
     return st;
-  }).catch(() => {
-    CODEUP.st = null;
-    CODEUP.apiDown = true;
+  }).catch((err) => {
+    if (err && err.isTimeout) {
+      CODEUP.lastTimeout = true;
+      CODEUP.apiDown = false;
+    } else {
+      CODEUP.lastTimeout = false;
+      CODEUP.st = null;
+      CODEUP.apiDown = true;
+    }
     if (!CODEUP.polling) CODEUP.running = false;
     syncVersionBadge();
     return null;
   }).finally(() => {
+    if (wantForce) CODEUP.checking = false;
     if (CODEUP.fetchPromise === p) {
       CODEUP.fetchPromise = null;
       CODEUP.fetchForce = false;
     }
+    syncVersionBadge();
   });
   CODEUP.fetchPromise = p;
   return p;
@@ -7857,24 +8087,36 @@ function startCodePolling() {
           stopCodePolling();
           CODEUP.running = false;
           syncVersionBadge();
-          showCodePanel('读取更新进度失败，请确认程序是否仍在运行。', 'is-warn');
+          showCodePanel('读取更新进度失败，请确认程序是否仍在运行。', 'is-warn', {
+            progress: { show: true, percent: 100, cls: 'is-warn', running: false, label: '进度读取中断' },
+          });
         }
         return;
       }
       CODEUP.pollFails = 0;
-      /* 只等「自己点出来的那一轮」；更新完把结果和重启指引一起摆进面板。 */
-      if (st.updating === true) { panelStatus(codeText(st)); return; }
+      /* 只等「自己点出来的那一轮」；更新完把进度、阶段与重启指引一起摆进面板。 */
+      if (st.updating === true) {
+        showCodePanel(codeText(st), '', progressViewFromStatus(st, true));
+        return;
+      }
       stopCodePolling();
       CODEUP.running = false;
       syncVersionBadge();
-      showCodePanel(codeText(st) || '检查完成',
-                    String(st.last_result || '') === 'failed' ? 'is-bad' : '');
+      const isBad = String(st.last_result || '') === 'failed';
+      showCodePanel(codeText(st) || '检查完成', isBad ? 'is-bad' : '', progressViewFromStatus(st, false));
     });
-  }, 1500);
+  }, 800);
 }
 
 function handleCodeCheckResult(fresh) {
   if (!fresh) {
+    if (CODEUP.lastTimeout) {
+      showCodePanel('连接 GitHub 超时（超过 40 秒无响应），请检查网络或稍后重试。', 'is-bad', {
+        stages: [{ label: '连接 GitHub 检查远端版本', status: 'failed', note: '请求超时（>40s）' }],
+        progress: { show: true, percent: 100, cls: 'is-bad', running: false, label: '连接超时' },
+      });
+      return;
+    }
     showCodePanel(CODEUP.apiDown ? codeBlockedReason(null) : '暂时读不到更新状态，请稍后再试。', 'is-warn');
     return;
   }
@@ -7892,21 +8134,37 @@ function handleCodeCheckResult(fresh) {
   if (fresh.fetch_ok === false) {
     showCodePanel('检查 GitHub 更新失败' +
       (fresh.detect_error ? '（' + fresh.detect_error + '）' : '') +
-      '。本地版本 ' + (fresh.local_head || '?') + '，请检查网络或 GitHub 连接后重试。', 'is-bad');
+      '。本地版本 ' + (fresh.local_head || '?') + '，请检查网络或 GitHub 连接后重试。', 'is-bad', {
+      stages: [{ label: '连接 GitHub 检查远端版本', status: 'failed', note: fresh.detect_error || '检查失败' }],
+      progress: { show: true, percent: 100, cls: 'is-bad', running: false, label: '检查失败' },
+    });
     return;
   }
   if ((fresh.behind || 0) > 0) { runCodeUpdate(); return; }
   showCodePanel('已是最新（本地 ' + (fresh.local_head || '?') + '）。' +
     (fresh.checked_at_bjt
-      ? '检测于 ' + fresh.checked_at_bjt.slice(0, 16).replace('T', ' ') + ' 北京' : ''));
+      ? '检测于 ' + fresh.checked_at_bjt.slice(0, 16).replace('T', ' ') + ' 北京' : ''), '', {
+    stages: [{ label: '连接 GitHub 检查远端版本', status: 'done', note: '已是最新' }],
+    progress: { show: true, percent: 100, cls: 'is-ok', running: false, label: '检查完成 · 已是最新' },
+  });
 }
 
 function runCodeUpdate() {
   const st = CODEUP.st;
-  if (CODEUP.running || (st && st.updating)) { showCodePanel('正在更新代码，请稍候…'); return; }
+  if (CODEUP.running || (st && st.updating)) {
+    showCodePanel('正在更新代码，请稍候…', '', progressViewFromStatus(st, true));
+    return;
+  }
   if (!st && !CODEUP.apiDown) {
-    showCodePanel('正在检查 GitHub 上的最新代码…');
-    refreshCodeStatus(false).then(handleCodeCheckResult);
+    UPD_TIMER.startedAt = Date.now();
+    showCodePanel('正在检查 GitHub 上的最新代码…', '', {
+      stages: [{ label: '连接 GitHub 检查远端版本', status: 'running' }],
+      progress: {
+        show: true, indeterminate: true, running: true, startedAt: UPD_TIMER.startedAt,
+        label: '正在连接 GitHub 获取最新版本信息…',
+      },
+    });
+    refreshCodeStatus(true).then(handleCodeCheckResult);
     return;
   }
   const why = codeBlockedReason(st);
@@ -7922,21 +8180,43 @@ function runCodeUpdate() {
   }
   if (!(st && (st.behind || 0) > 0)) {
     /* 没有现成的「有新版」结论：强刷一次检测，再按新结论如实回话。 */
-    showCodePanel('正在检查 GitHub 上的最新代码…');
+    UPD_TIMER.startedAt = Date.now();
+    showCodePanel('正在检查 GitHub 上的最新代码…', '', {
+      stages: [{ label: '连接 GitHub 检查远端版本', status: 'running' }],
+      progress: {
+        show: true, indeterminate: true, running: true, startedAt: UPD_TIMER.startedAt,
+        label: '正在连接 GitHub 获取最新版本信息…',
+      },
+    });
     refreshCodeStatus(true).then(handleCodeCheckResult);
     return;
   }
   CODEUP.running = true;
   syncVersionBadge();
-  showCodePanel('正在拉取最新代码：' + String(st.remote_subject || '').slice(0, 60) + '…');
+  if (!UPD_TIMER.startedAt) UPD_TIMER.startedAt = Date.now();
+  showCodePanel('正在拉取最新代码：' + String(st.remote_subject || '').slice(0, 60) + '…', '', {
+    stages: [
+      { label: '连接 GitHub 拉取远端', status: 'running' },
+      { label: '比对本地与远端版本', status: 'pending' },
+      { label: '合并最新代码（--ff-only）', status: 'pending' },
+      { label: '同步说明并刷新状态', status: 'pending' },
+    ],
+    progress: {
+      show: true, indeterminate: false, percent: 12, running: true, startedAt: UPD_TIMER.startedAt,
+      label: '正在发起代码更新（12%）',
+    },
+  });
   postJson('/api/code_update/start', {}).then(() => {
+    refreshCodeStatus().catch(() => {});
     startCodePolling();
   }).catch((e) => {
     CODEUP.running = false;
     syncVersionBadge();
     const msg = (e.payload && (e.payload.message || e.payload.error))
       || e.message || ('HTTP ' + (e.httpStatus || '无响应'));
-    showCodePanel('没能发起代码更新：' + msg, 'is-bad');
+    showCodePanel('没能发起代码更新：' + msg, 'is-bad', {
+      progress: { show: true, percent: 100, cls: 'is-bad', running: false, label: '发起更新失败' },
+    });
   });
 }
 
@@ -7969,12 +8249,12 @@ function initDbStatusUi() {
     if (document.hidden) stopPolling();
     else if (DBUP.runId && !DBUP.terminal) startPolling();
   });
-  addEventListener('pagehide', () => { stopPolling(); stopDailyPolling(); stopCodePolling(); });
+  addEventListener('pagehide', () => { stopPolling(); stopDailyPolling(); stopCodePolling(); stopPanelElapsed(); });
+  syncVersionBadge();     // 立即绑定版本号点击事件，不让首轮 fetch 阻塞点击
   renderDbStamp();
   refreshDbStatus();      // fire-and-forget：失败只在页头降级，不抛未捕获异常
   refreshDailyStatus();   // 本机更新器状态：未安装时按钮直接说明原因
   setInterval(refreshDailyStatus, 60000);
-  syncVersionBadge();     // 立即绑定版本号点击事件，不让首轮 fetch 阻塞点击
   refreshCodeStatus(BOOT_CHECK_UPDATE);    // 版本徽章：GitHub 新代码检测；接口没加载时在 title 里说明原因
   if (BOOT_CHECK_UPDATE) runCodeUpdate();
   setInterval(refreshCodeStatus, 60000);
@@ -7987,6 +8267,8 @@ async function init() {
   // 普通整页加载代表没有可恢复的主页面；清掉上次独立栏目留下的返回标记。
   try { sessionStorage.removeItem('bazi_main_return'); } catch (e) {}
   AppTip.init();
+  // 首屏数据拉取前先绑好版本号点击，避免首屏加载慢或中途异常时左上角徽章点不动。
+  try { syncVersionBadge(); } catch (e) { console.error('版本号点击绑定失败', e); }
   ['木', '火', '土', '金', '水'].forEach((e) => {
     ['#p-stem-el', '#b-stem-el', '#p-branch-el', '#b-branch-el'].forEach((s) => {
       $(s).appendChild(el('option', null, e)).value = e;
@@ -8639,7 +8921,7 @@ async function init() {
   }
   /* 数据库更新时间那行小字：必须在首屏闸门之后 fire-and-forget，
      绝不插进 NAV.ready 之前阻塞首屏；内部自带 catch，不抛未捕获异常。 */
-  try { initDbStatusUi(); } catch (e) { /* 静默降级，不影响任何页签 */ }
+  try { initDbStatusUi(); } catch (e) { console.error('状态栏/更新 UI 初始化异常', e); }
   try { initAuthUi(); } catch (e) { console.error('认证 UI 初始化异常', e); }
   addEventListener('popstate', (e) => {
     applyHistoryState(readUrlState(), e.state).catch((err) => console.error(err));

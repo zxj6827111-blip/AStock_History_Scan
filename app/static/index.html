@@ -6,7 +6,7 @@
 <title>八字流月冲合与历史涨跌查询 · V1.3</title>
 <link rel="icon" href="data:,">
 <script src="/static/tailwindcss.min.js"></script>
-<link rel="stylesheet" href="/static/style.css?v=1.5.0">
+<link rel="stylesheet" href="/static/style.css?v=1.5.1">
 <link rel="stylesheet" href="/static/gua.css?v=gua6">
 <style>
   body.segmode #o-core-bar,
@@ -994,6 +994,15 @@
     <button id="upd-panel-close" type="button" class="upd-x" aria-label="关闭更新进度面板">✕</button>
   </div>
   <div id="upd-panel-status" class="upd-panel-status" role="status" aria-live="polite"></div>
+  <div id="upd-progress" class="upd-progress hidden" aria-live="polite">
+    <div class="upd-pbar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div id="upd-pbar-fill" class="upd-pbar-fill" style="width: 0%"></div>
+    </div>
+    <div class="upd-pbar-meta">
+      <span id="upd-pbar-label"></span>
+      <span id="upd-pbar-elapsed"></span>
+    </div>
+  </div>
   <div id="upd-stages" class="upd-stages"></div>
   <pre id="upd-log" class="upd-log" role="log" aria-label="更新日志尾部（最后 40 行）"></pre>
 </div>
@@ -1042,7 +1051,7 @@
 
 <script src="/static/gua_card.js?v=gua3"></script>
 <script src="/static/nav_shell.js?v=1.0.7"></script>
-<script src="/static/app.js?v=1.9.8"></script>
+<script src="/static/app.js?v=1.9.9"></script>
 <script src="/static/v5_lowpoint.js?v=v5.10"></script>
 </body>
 </html>
