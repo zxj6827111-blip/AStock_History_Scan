@@ -183,7 +183,7 @@ def connect(path=None) -> sqlite3.Connection:
     if "target_pct" not in cols:
         con.execute("ALTER TABLE position_meta ADD COLUMN target_pct REAL")
         con.commit()
-    # 261203 方法论：记录开仓段位与分段持有期 x（旧仓保持 NULL，不误触到期退出）
+    # 261213 方法论：记录开仓段位与分段持有期 x（旧仓保持 NULL，不误触到期退出）
     if "entry_segment" not in cols:
         con.execute("ALTER TABLE position_meta ADD COLUMN entry_segment TEXT")
         con.commit()

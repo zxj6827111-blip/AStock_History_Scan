@@ -412,11 +412,13 @@ def _policy_filter_plan(plan) -> tuple[dict, dict | None]:
                                      config.month_rules_dir())
     seg_id = str(plan.get("segment_id") or "")
     allow_new = signals.new_buy_allowed(rules, seg_id)
+    d_v2_st = (rules.get("strategies") or {}).get("d_v2") or {}
+    d_v2_live = str(d_v2_st.get("execution_mode") or "signal_only") == "live"
     intents = dict(plan.get("intents") or {})
     allowed_buys, blocked_buys = [], []
     for b in intents.get("buys") or []:
         reasons = []
-        if str(b.get("strategy") or "") == "d_v2":
+        if str(b.get("strategy") or "") == "d_v2" and not d_v2_live:
             reasons.append("D_V2 全段位仅观察，不自动下单")
         if not allow_new:
             reasons.append(f"段 {seg_id or '—'} 全策略禁止新开仓/加仓")

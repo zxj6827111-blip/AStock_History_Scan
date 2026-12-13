@@ -1,12 +1,15 @@
 """盘后信号定稿：指定归档报告 → 四类策略意图 → 调仓计划（含语义哈希）。
 
-口径（2026-11-23 实施计划 + 261203 方法论升级）：
+口径（2026-11-23 实施计划 + 261213 方法论升级）：
 - 只读生成器 stdout 指向的归档 JSON；不读 latest.json；
+- Regime 优先（261213 §4.1）：Bear/下跌/非下跌三档决定哪些信号可做；
+  B8 仅非下跌可做（Bear −4.14%/下跌 −3.21% 禁止）；S1_C 仅 Bear/下跌做；
+  当月基准 > +5% 强上涨月仓位降为 1/4（§5）；
 - B8：group==B 且 b_tier==B8 且 b_tier_action=='执行' 且 no_chase=false 且非金叉日 >7% 追入，且段允许新买、代理指数非 MA120 上方刚破位；优先水下金叉；
-- S1/C：仅在月度执行配置的 buy_dates（S1 末交易日）从 C 组生成，过期不追；同样应用 261203 质量过滤与水下金叉优先；
-- D_V1：d_v1_state=='first_break_today'（PM 档收盘确认）次日执行；buy_today/expired 不买；
-- D_V2：d_v2_signal=true 仅记录观察信号，全段位不自动生成买单；
-- 退出：止损 / 破月初价 / 目标 / S5 减仓 / S6 清仓 / 261203 分段持有期 x 到期（S1=10、S2=5、S3=3，仅主策略且明确带 hold_days 或 entry_segment 的新仓）；
+- S1/C：仅在月度执行配置的 buy_dates（S1 末交易日）从 C 组生成，过期不追；同样应用 261213 质量过滤与水下金叉优先；
+- D_V1：按 Regime 选版本——Bear 用 V1（+2.38%）、下跌用 V2（+0.88%）、非下跌 V1/V2 均可；
+- D_V2：Bear/下跌市可执行（下跌 1/2、Bear 1/4）；非下跌仅观察；D 块不去重，但同票同月合计 ≤1/2；
+- 退出：止损 / 破月初价 / 目标 / S5 减仓 / S6 清仓 / 261213 分段持有期 x 到期（S1=10、S2=5、S3=3/12，仅主策略且明确带 hold_days 或 entry_segment 的新仓）；
 - 已持仓（任意策略）不重复开仓；报告缺行/缺月度执行配置 → 阻止相关计划并告警，绝不解释成卖出；
 - 语义哈希只覆盖交易字段（排除 generated_at 等展示字段）：同语义幂等、修订生新计划。
 """
@@ -44,7 +47,7 @@ _HASH_ROW_KEYS = (
 
 
 def _is_cross_day_chase(row: dict, st: dict) -> bool:
-    """261203 质量过滤：金叉当日涨幅 > 阈值（默认 7%）回避追入。"""
+    """261213 质量过滤：金叉当日涨幅 > 阈值（默认 7%）回避追入。"""
     if row.get("cross_day_chase"):
         return True
     max_pct = st.get("max_cross_day_pct")
@@ -55,13 +58,73 @@ def _is_cross_day_chase(row: dict, st: dict) -> bool:
 
 
 def _is_ma120_fresh_break(rep: dict) -> bool:
-    """261203 质量过滤：代理指数处于「非 Bear 下跌·MA120 上方刚破位」最差 Regime。"""
+    """261213 质量过滤：代理指数处于「非 Bear 下跌·MA120 上方刚破位」最差 Regime。"""
     proxy = ((rep.get("index_filter") or {}).get("proxy")) or {}
     return bool(proxy.get("ma120_fresh_break"))
 
 
+def _regime_class(rep: dict) -> str:
+    """261213 三档 Regime：Bear / 下跌 / 非下跌（代理指数优先，缺省 Bear）。"""
+    proxy = ((rep.get("index_filter") or {}).get("proxy")) or {}
+    pr = proxy.get("proxy_regime")
+    if pr == "Bear":
+        return "Bear"
+    if pr and str(pr).startswith("Down"):
+        return "下跌"
+    if pr == "NonDown":
+        return "非下跌"
+    fb = (rep.get("index_filter") or {}).get("regime") or "Bear"
+    return "Bear" if fb == "Bear" else "非下跌"
+
+
+def _baseline_bucket(rep: dict) -> str:
+    """261213 §5：当月基准强弱（strong_up >+5% / down <-5% / range）。"""
+    return str(((rep.get("baseline") or {}).get("bucket")) or "unknown")
+
+
+def _block_reason(strategy: str, regime_cls: str, baseline_bucket: str,
+                  seg_id: str) -> str | None:
+    """261213 闸门：先看当月基准（§5），再按 Regime 信号表（§4.1）；None 放行。"""
+    if strategy == "b8":
+        if baseline_bucket == "strong_up":
+            return "当月基准 >+5% 强上涨月：261213 只做 S1_C/D_V1（≤1/4），B8 不新买"
+        # S2 段 B 组 = S2_B（下跌 +1.20%）；S3 段 B8 仅非下跌（+0.72%）
+        if seg_id == "S2":
+            if regime_cls != "下跌":
+                return f"S2_B 在 {regime_cls} 无正期望（261213：下跌 +1.20%；非下跌 +0.35% 观察）"
+        elif regime_cls != "非下跌":
+            return (f"S3_B8 在 {regime_cls} 为负期望"
+                    f"（Bear −4.14%/下跌 −3.21%，261213 禁止）")
+        return None
+    if strategy == "s1c":
+        if regime_cls == "非下跌":
+            return "S1_C 在非下跌仅 +0.46%（45%），261213 降为观察"
+        if baseline_bucket == "strong_up":
+            return "强上涨月 S1_C 仅 ≤1/4 小仓（261213 §5 少动）"
+        return None
+    if strategy == "d_v1":
+        if regime_cls == "下跌":
+            return "D_V1 在下跌市仅 +0.05%，261213 不值得做（改用 D_V2）"
+        if baseline_bucket == "strong_up":
+            return "强上涨月 D_V1 仅 ≤1/4 小仓（261213 §5 少动）"
+        return None
+    if strategy == "d_v2":
+        if baseline_bucket == "strong_up":
+            return "强上涨月 261213 不做 D 反转（只做 S1_C/D_V1 ≤1/4）"
+    return None
+
+
+def _d_weight(strategy: str, regime_cls: str, st: dict) -> float:
+    """D 块按 Regime 仓位（261213 §4.2）：V1 Bear 1/2、下跌 1/4、非下跌 1/4；
+    V2 下跌 1/2、Bear 1/4、非下跌 1/4。以 per_name_weight 为满仓口径。"""
+    base = float(st.get("per_name_weight", 5.0))
+    if strategy == "d_v1":
+        return base if regime_cls == "Bear" else base / 2.0
+    return base if regime_cls == "下跌" else base / 2.0
+
+
 def _resolve_hold_days(strategy: str, seg_id: str, rules: dict) -> int | None:
-    """读取 261203 分段持有期 x（S1=10、S2=5、S3=3）；未配置返回 None。"""
+    """读取 261213 分段持有期 x（S1=10、S2=5、S3=3/12）；未配置返回 None。"""
     st = (rules.get("strategies") or {}).get(strategy) or {}
     by_seg = st.get("hold_days_by_segment") or {}
     if seg_id and seg_id in by_seg and by_seg[seg_id] is not None:
@@ -94,12 +157,18 @@ def load_report(path, allow_intraday: bool = False) -> dict:
 
 
 def semantic_hash(rep: dict) -> str:
-    """交易语义哈希：同语义同哈希（幂等）；展示字段变化不算修订。"""
+    """交易语义哈希：同语义同哈希（幂等）；展示字段变化不算修订。
+
+    261213：Regime 档位与当月基准桶决定哪些信号可做，必须纳入哈希——
+    Regime 翻转但个股字段未变时，计划也应视为新语义并重修订。
+    """
     rows = sorted(rep.get("rows") or [], key=lambda r: r.get("code") or "")
     payload = {
         "month_id": rep.get("month_id"),
         "asof_date": rep.get("asof_date"),
         "regime": (rep.get("index_filter") or {}).get("regime"),
+        "regime_class": _regime_class(rep),
+        "baseline_bucket": _baseline_bucket(rep),
         "ma120_fresh_break": _is_ma120_fresh_break(rep),
         "segment_id": (rep.get("current_segment") or {}).get("id"),
         "rows": [{k: r.get(k) for k in _HASH_ROW_KEYS} for r in rows],
@@ -143,7 +212,7 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
 
     held: 活跃持仓（含 adopted 基线仓；weight 取自最近一次成功回读）；
     month_positions: 本月全部开仓记录（含已平仓，供同月去重）；
-    trade_dates: 升序交易日历（用于 261203 分段持有期 x 到期判断）；
+    trade_dates: 升序交易日历（用于 261213 分段持有期 x 到期判断）；
     holds 可能带 trailing_updated=True（S4+ 移动止损只上移，引擎负责回写）。
     """
     rows = {str(r.get("code")): r for r in rep.get("rows") or [] if r.get("code")}
@@ -153,6 +222,8 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
     signal_date = str(rep.get("asof_date") or "")
     strategies = rules.get("strategies") or {}
     ma120_break = _is_ma120_fresh_break(rep)
+    regime_cls = _regime_class(rep)
+    baseline_bucket = _baseline_bucket(rep)
 
     # B8 收盘可执行代码集（供盘中试探的收盘确认/撤回判断，也供新买）
     b8_st = strategies.get("b8") or {}
@@ -198,7 +269,7 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
             tgt = h.get("target")
             if tgt is not None and close >= float(tgt):
                 reason = f"收盘 {close} ≥ 目标 {tgt}"
-        # 261203 分段持有期 x 到期退出：仅作用于主策略（b8/s1c）且记录了 hold_days 或 entry_segment 的仓位
+        # 261213 分段持有期 x 到期退出：仅作用于主策略（b8/s1c）且记录了 hold_days 或 entry_segment 的仓位
         if reason is None and strategy in MAIN_STRATEGIES:
             hd = h.get("hold_days")
             if hd is None and h.get("entry_segment"):
@@ -207,7 +278,7 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
             if hd is not None and int(hd) > 0 and entry_dt and signal_date:
                 held_days = pcal.trading_days_held(entry_dt, signal_date, trade_dates)
                 if held_days >= int(hd):
-                    reason = f"持有期到期（已持 {held_days}/{int(hd)} 交易日，261203 分段 x={int(hd)}）"
+                    reason = f"持有期到期（已持 {held_days}/{int(hd)} 交易日，261213 分段 x={int(hd)}）"
         if reason is not None:
             exits.append({"code": code, "strategy": strategy,
                           "month_id": h.get("month_id"),
@@ -305,12 +376,6 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
 
     def _try_buy(strategy: str, code: str, row: dict, weight: float, why: str) -> None:
         nonlocal total
-        if strategy == "d_v2":
-            excluded.append({"code": code, "name": row.get("name"),
-                             "strategy": strategy, "signal_only": True,
-                             "blocked_reason": "d_v2_signal_only",
-                             "reason": "D_V2 全段位仅观察，不自动下单"})
-            return
         if not new_buy_allowed(rules, seg_id):
             excluded.append({"code": code, "name": row.get("name"),
                              "strategy": strategy,
@@ -349,7 +414,7 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
         })
         total = round(total + weight, 4)
 
-    # B8 执行档（261203：优先水下金叉、次按 MTD 降序；拦截 no_chase / 金叉日>7% / MA120刚破位）
+    # B8 执行档（261213：Regime 表优先——S3 仅非下跌、S2 仅下跌；优先水下金叉；拦截 no_chase / 金叉日>7% / MA120刚破位）
     st = strategies.get("b8") or {}
     if st.get("enabled"):
         allowed = set(st.get("buy_segments") or [])
@@ -367,22 +432,28 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
             if _is_cross_day_chase(r, st):
                 excluded.append({"code": code, "strategy": "b8",
                                  "blocked_reason": "cross_day_chase",
-                                 "reason": "金叉当日涨幅 >7% 回避追入（261203）"})
+                                 "reason": "金叉当日涨幅 >7% 回避追入（261213）"})
                 continue
             if ma120_break and st.get("avoid_ma120_fresh_break"):
                 excluded.append({"code": code, "strategy": "b8",
                                  "blocked_reason": "ma120_fresh_break",
-                                 "reason": "代理指数在 MA120 上方刚破位，回避新开仓（261203）"})
+                                 "reason": "代理指数在 MA120 上方刚破位，回避新开仓（261213）"})
                 continue
             if seg_id not in allowed:
                 excluded.append({"code": code, "strategy": "b8",
                                  "reason": f"段 {seg_id or '—'} 不允许 B8 新买"})
                 continue
+            block = _block_reason("b8", regime_cls, baseline_bucket, seg_id)
+            if block:
+                excluded.append({"code": code, "strategy": "b8",
+                                 "blocked_reason": "regime_gate",
+                                 "reason": block})
+                continue
             uw_tag = "·水下金叉优先" if r.get("underwater_cross") else ""
             _try_buy("b8", code, r, float(st.get("per_name_weight", 10.0)),
-                     f"B8 执行档{uw_tag}（MTD {r.get('mtd_pct')}%）")
+                     f"B8 执行档{uw_tag}（{regime_cls}·MTD {r.get('mtd_pct')}%）")
 
-    # S1/C 早买（只在 buy_dates 当天定稿的 C 组；过期不追；261203 优先水下金叉并应用质量过滤）
+    # S1/C 早买（只在 buy_dates 当天定稿的 C 组；过期不追；261213 Bear/下跌才做、强上涨月 ≤1/4）
     st = strategies.get("s1c") or {}
     if st.get("enabled"):
         buy_dates = {str(d) for d in st.get("buy_dates") or []}
@@ -395,44 +466,71 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
                 if _is_cross_day_chase(r, st):
                     excluded.append({"code": code, "strategy": "s1c",
                                      "blocked_reason": "cross_day_chase",
-                                     "reason": "金叉当日涨幅 >7% 回避追入（261203）"})
+                                     "reason": "金叉当日涨幅 >7% 回避追入（261213）"})
                     continue
                 if ma120_break and st.get("avoid_ma120_fresh_break"):
                     excluded.append({"code": code, "strategy": "s1c",
                                      "blocked_reason": "ma120_fresh_break",
-                                     "reason": "代理指数在 MA120 上方刚破位，回避新开仓（261203）"})
+                                     "reason": "代理指数在 MA120 上方刚破位，回避新开仓（261213）"})
                     continue
+                block = _block_reason("s1c", regime_cls, baseline_bucket, seg_id)
+                if block:
+                    excluded.append({"code": code, "strategy": "s1c",
+                                     "blocked_reason": "regime_gate",
+                                     "reason": block})
+                    continue
+                weight = float(st.get("per_name_weight", 10.0))
+                if baseline_bucket == "strong_up":
+                    weight = round(weight / 2.0, 2)   # §5：强上涨月 ≤1/4 小仓
                 uw_tag = "·水下金叉优先" if r.get("underwater_cross") else ""
-                _try_buy("s1c", code, r,
-                         float(st.get("per_name_weight", 10.0)), f"S1 末 C 组早买{uw_tag}")
+                _try_buy("s1c", code, r, weight,
+                         f"S1 末 C 组早买{uw_tag}（{regime_cls}·基准 {baseline_bucket}）")
 
-    # D_V1（仅 first_break_today；ST 再半）
+    # D_V1（仅 first_break_today；按 Regime 分仓位——Bear 1/2、其余 1/4；下跌市 V1 不做）
     st = strategies.get("d_v1") or {}
     if st.get("enabled"):
-        w = float(st.get("per_name_weight", 5.0))
         st_w = st.get("st_weight")
         for r in sorted(rep.get("rows") or [], key=lambda x: str(x.get("code"))):
             if r.get("d_v1_state") != "first_break_today":
                 continue
             code, name = str(r.get("code")), str(r.get("name") or "")
+            block = _block_reason("d_v1", regime_cls, baseline_bucket, seg_id)
+            if block:
+                excluded.append({"code": code, "strategy": "d_v1",
+                                 "blocked_reason": "regime_gate",
+                                 "reason": block})
+                continue
+            weight = _d_weight("d_v1", regime_cls, st)
             is_st = "ST" in name.upper()
-            weight = float(st_w) if (is_st and st_w is not None) else w
+            if is_st and st_w is not None:
+                weight = float(st_w) / 2.0 if regime_cls != "Bear" else float(st_w)
             _try_buy("d_v1", code, r, weight,
-                     "D_V1 首次收盘跌破月初价，次日开盘买"
+                     f"D_V1 首次收盘跌破月初价，次日开盘买（{regime_cls}）"
                      + ("（ST 再半）" if is_st and st_w is not None else ""))
 
-    # D_V2：方法论 §4.5 只提供观察信号；仓位/排序/退出未经补充论证，不自动下单。
+    # D_V2（261213：Bear/下跌市可执行（下跌 1/2、Bear 1/4）；非下跌/强上涨月仅观察）
     st = strategies.get("d_v2") or {}
     if st.get("enabled"):
+        d_v2_live = st.get("execution_mode") == "live"
         for r in sorted(rep.get("rows") or [], key=lambda x: str(x.get("code"))):
-            if r.get("d_v2_signal"):
+            if not r.get("d_v2_signal"):
+                continue
+            block = _block_reason("d_v2", regime_cls, baseline_bucket, seg_id)
+            if (not d_v2_live) or block or regime_cls == "非下跌":
+                reason = block or ("D_V2 在非下跌无正期望，261213 仅观察"
+                                   if regime_cls == "非下跌"
+                                   else "D_V2 MTM 上拐；仅观察，不自动下单")
                 excluded.append({
                     "code": str(r.get("code")), "name": r.get("name"),
                     "strategy": "d_v2", "signal_only": True,
                     "blocked_reason": "d_v2_signal_only",
                     "entry_ref": r.get("close"), "mtm_pct": r.get("mtm_pct"),
                     "mtm_prev": r.get("mtm_prev"),
-                    "reason": "D_V2 MTM 上拐；全段位仅观察，不自动下单"})
+                    "reason": reason})
+                continue
+            _try_buy("d_v2", str(r.get("code")), r,
+                     _d_weight("d_v2", regime_cls, st),
+                     f"D_V2 MTM 上拐（{regime_cls}）")
 
     return {"buys": buys, "exits": exits, "holds": holds,
             "excluded": excluded, "warnings": warnings,
@@ -470,7 +568,12 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
         return {"buys": [], "excluded": [], "warnings": [f"段 {seg_id or '—'} 不允许 B8 新买"]}
     if _is_ma120_fresh_break(rep) and st.get("avoid_ma120_fresh_break"):
         return {"buys": [], "excluded": [],
-                "warnings": ["代理指数在 MA120 上方刚破位，回避 B8 盘中试探（261203）"]}
+                "warnings": ["代理指数在 MA120 上方刚破位，回避 B8 盘中试探（261213）"]}
+    regime_cls = _regime_class(rep)
+    block = _block_reason("b8", regime_cls, _baseline_bucket(rep), seg_id)
+    if block:
+        return {"buys": [], "excluded": [],
+                "warnings": [f"B8 盘中试探被 Regime 闸门拦截：{block}"]}
     ratio = float(st.get("probe_ratio", 1.0 / 3.0))
     probe_w = round(float(st.get("per_name_weight", 10.0)) * ratio, 2)
     total = round(sum(float(h.get("weight") or 0.0) for h in held), 2)
@@ -487,7 +590,7 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
         if _is_cross_day_chase(r, st):
             excluded.append({"code": code, "strategy": "b8",
                              "blocked_reason": "cross_day_chase",
-                             "reason": "金叉当日涨幅 >7% 回避追入（261203）"})
+                             "reason": "金叉当日涨幅 >7% 回避追入（261213）"})
             continue
         if code in held_codes:
             excluded.append({"code": code, "strategy": "b8",

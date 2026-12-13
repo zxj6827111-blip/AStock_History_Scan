@@ -26,8 +26,9 @@ DATES = ["2026-11-12", "2026-11-13", "2026-11-19", "2026-11-20",
          "2026-11-23", "2026-11-24", "2026-12-07"]
 
 
-def make_report(rows, asof="2026-11-20", seg_id="S3", session="PM"):
-    return {
+def make_report(rows, asof="2026-11-20", seg_id="S3", session="PM",
+                proxy_regime="NonDown"):
+    rep = {
         "schema": "survivor_report_v1", "month_id": "2026-M10",
         "asof_date": asof, "session": session,
         "generated_at_bjt": asof + " 15:05:00",
@@ -36,6 +37,10 @@ def make_report(rows, asof="2026-11-20", seg_id="S3", session="PM"):
         "index_filter": {"regime": "Bear", "text": "x"},
         "rows": rows,
     }
+    if proxy_regime is not None:
+        rep["index_filter"]["proxy"] = {"proxy_regime": proxy_regime,
+                                        "ma120_fresh_break": False}
+    return rep
 
 
 def row_b8(code, close=10.0, mtd=5.0):

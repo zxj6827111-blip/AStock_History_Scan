@@ -130,7 +130,7 @@
     return `<span class="sv-badge g-${esc(g || "")}">${esc(label)}</span>`;
   }
 
-  /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 与 261203 全程金叉/水下/金叉日>7% 标记。 */
+  /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 与 261213 全程金叉/水下/金叉日>7% 标记。 */
   function crossCell(r) {
     const cross = r.cross || "—";
     const cls = cross === "金叉" ? " up" : (cross === "死叉" ? " down" : "");
@@ -820,14 +820,24 @@
     const proxy = idx.proxy || null;
     const text = idx.text || "—";
     const regime = idx.regime || "—";
-    const label = regime === "Bear" ? "弱势（Bear · 半仓上限）" : (regime === "Bull" ? "强势（Bull）" : regime);
+    /* 261213：三档 Regime 优先（regime_class），旧字段仅作回落 */
+    const cls = idx.regime_class
+      || (proxy && proxy.proxy_regime === "Bear" ? "Bear"
+        : (proxy && /^Down/.test(proxy.proxy_regime || "") ? "下跌"
+          : (proxy && proxy.proxy_regime === "NonDown" ? "非下跌" : null)));
+    const label = cls === "Bear" ? "弱势（Bear · 半仓上限）"
+      : (cls === "下跌" ? "下跌（防守信号）"
+        : (cls === "非下跌" ? "非下跌（常规仓位）" : regime));
     if (proxy && proxy.ma120_fresh_break) {
       setChip($("index-chip"), `${label} · ⚠️ 代理 MA120 刚破位`, "risk");
     } else {
-      setChip($("index-chip"), label, regime === "Bear" ? "warn" : (regime === "Bull" ? "ok" : ""));
+      setChip($("index-chip"), label, cls === "Bear" ? "warn" : (cls === "非下跌" ? "ok" : ""));
     }
+    const bl = rep.baseline || {};
+    let full = text;
+    if (bl.text && bl.pct != null) full = `${bl.text} ｜ ${text}`;
     $("index-stale").classList.toggle("hidden", !/未更新|滞后|止于/.test(text));
-    $("index-text").textContent = text;
+    $("index-text").textContent = full;
   }
 
   function missingText(m) {
@@ -1231,6 +1241,7 @@
       d_v1_stats: "D 反转 V1", d_v2_stats: "D 反转 V2",
       d_s3_rebound: "S3 反抽", feishu_brief: "飞书口径",
       mode_b: "全样本基准", s6_high: "S6 离场",
+      regime_table: "Regime 信号表", baseline_rule: "基准优先规则",
     };
     $("research-notes").innerHTML = Object.entries(rc).map(([k, v]) =>
       `<p><b>${esc(labels[k] || k)}：</b>${esc(v)}</p>`).join("");
