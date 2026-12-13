@@ -530,7 +530,7 @@ class CodeUpdateFrontendContractTest(unittest.TestCase):
         self.assertIn('id="upd-progress"', index_html)
         self.assertIn('id="upd-pbar-fill"', index_html)
         self.assertIn("/static/style.css?v=1.5.1", index_html)
-        self.assertIn("/static/app.js?v=1.9.9", index_html)
+        self.assertIn("/static/app.js?v=1.9.10", index_html)
         self.assertIn(".upd-progress", style_css)
         self.assertIn(".upd-pbar-fill", style_css)
         self.assertIn("upd-indeterminate", style_css)
