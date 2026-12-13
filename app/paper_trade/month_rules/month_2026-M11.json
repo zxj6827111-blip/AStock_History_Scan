@@ -58,7 +58,7 @@
     },
     "d_v2": {
       "enabled": true,
-      "execution_mode": "signal_only",
+      "execution_mode": "live",
       "buy_segments": [
         "S1",
         "S2",
@@ -67,7 +67,7 @@
       "per_name_weight": 5.0,
       "target_pct": 3.0,
       "stop_pct": -5.0,
-      "_note": "261213：D_V2 已列为 Bear +0.96%/下跌 +0.88% 正期望，仓位下跌 1/2（5%）、Bear 1/4（2.5%）；但旧配置约定「未经确认前不得启用自动交易」，故暂维持 signal_only，待用户确认后改 execution_mode=live；D 块不去重、同票同月合计 ≤1/2"
+      "_note": "261213 启用（用户 2026-12-14 确认）：D_V2 下跌市自动下单、每只满配 5%（Regime 1/2 仓位），Bear 每只 2.5%（1/4）；非下跌与强上涨月仅观察。D 块不去重，同票同月合计 ≤1/2；+3% 目标 / −5% 止损"
     }
   },
   "s5_max_total_weight": 50.0,

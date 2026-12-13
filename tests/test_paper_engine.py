@@ -195,15 +195,37 @@ class TestPolicyGuard(EngineTestBase):
         self.assertEqual(len(audit["blocked_buys"]), 2)
         self.assertEqual(len(audit["blocked_topups"]), 1)
 
-    def test_filter_d_v2_even_in_allowed_segment(self):
+    def _signal_only_rules(self):
+        from paper_trade import signals
+        rules = json.loads((Path(__file__).resolve().parents[1]
+                            / "app/paper_trade/month_rules/month_2026-M10.json")
+                           .read_text(encoding="utf-8"))
+        rules["strategies"]["d_v2"]["execution_mode"] = "signal_only"
+        return rules
+
+    def test_filter_d_v2_signal_only_month_blocks(self):
+        # 261213：D_V2 是否可下单由月规则 execution_mode 决定；signal_only 月份仍拦截
+        from unittest import mock
         plan = self._legacy_plan(seg="S3", strategy="d_v2")
         plan["intents"] = {
             "buys": [{"code": "000001.SZ", "strategy": "b8", "weight": 10.0},
                      {"code": "000045.SZ", "strategy": "d_v2", "weight": 2.5}],
             "exits": [], "holds": [], "excluded": [], "warnings": []}
-        filtered, audit = engine._policy_filter_plan(plan)
+        with mock.patch.object(engine.signals, "load_month_rules",
+                               return_value=self._signal_only_rules()):
+            filtered, audit = engine._policy_filter_plan(plan)
         self.assertEqual([b["code"] for b in filtered["intents"]["buys"]], ["000001.SZ"])
         self.assertEqual(len(audit["blocked_buys"]), 1)
+
+    def test_filter_d_v2_live_month_passes(self):
+        # 261213 启用后（月规则 execution_mode=live），S3 的 D_V2 买意可通过执行前过滤
+        plan = self._legacy_plan(seg="S3", strategy="d_v2")
+        plan["intents"] = {
+            "buys": [{"code": "000045.SZ", "strategy": "d_v2", "weight": 5.0}],
+            "exits": [], "holds": [], "excluded": [], "warnings": []}
+        filtered, audit = engine._policy_filter_plan(plan)
+        self.assertEqual([b["code"] for b in filtered["intents"]["buys"]], ["000045.SZ"])
+        self.assertIsNone(audit)
 
     def test_live_legacy_plan_without_legal_action_never_submits(self):
         plan = self._legacy_plan()

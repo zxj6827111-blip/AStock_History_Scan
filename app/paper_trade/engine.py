@@ -405,7 +405,8 @@ def _build_basket(con, plan) -> tuple[dict, list]:
 def _policy_filter_plan(plan) -> tuple[dict, dict | None]:
     """过滤旧版/异常计划中的非法买意，保留合法退出与原持仓。
 
-    D_V2 全段位只观察；禁买段同时过滤 buys 和 holds.weight_target 补仓。
+    261213：D_V2 月规则 execution_mode=live 时可执行（Regime 闸门在信号生成端）；
+    仍为 signal_only 的月份在此拦截。禁买段同时过滤 buys 和 holds.weight_target 补仓。
     返回 (可执行副本, 审计信息)。原数据库计划不被改写。
     """
     rules = signals.load_month_rules(str(plan.get("month_id") or ""),

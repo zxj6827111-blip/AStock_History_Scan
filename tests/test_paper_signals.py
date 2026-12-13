@@ -231,6 +231,25 @@ class TestBuys(unittest.TestCase):
                                           "2026-11-25", "ZH", "r.json")
                 self.assertNotIn("000007.SZ", plan["target_weights"])
 
+    def test_d_v2_live_buys_in_bear_and_down(self):
+        # 261213 启用后：下跌市 1/2 仓（5%）、Bear 1/4（2.5%）；非下跌只观察
+        rules = make_rules()
+        rules["strategies"]["d_v2"]["execution_mode"] = "live"
+        r = row("000007.SZ", group="D", d_v2_signal=True,
+                close=9.0, mtm=-2.0, mtm_prev=-4.0)
+        for proxy, weight in (("Down_BelowMA120", 5.0), ("Bear", 2.5)):
+            with self.subTest(proxy=proxy):
+                out = signals.build_intents(
+                    make_report([r], seg_id="S3", proxy_regime=proxy),
+                    rules, [], [])
+                self.assertEqual([(b["strategy"], b["weight"]) for b in out["buys"]],
+                                 [("d_v2", weight)])
+        out_nd = signals.build_intents(
+            make_report([r], seg_id="S3", proxy_regime="NonDown"), rules, [], [])
+        self.assertEqual(out_nd["buys"], [])
+        obs = [x for x in out_nd["excluded"] if x.get("signal_only")]
+        self.assertTrue(obs and "非下跌" in obs[0]["reason"])
+
     def test_no_new_buy_segments_block_d_v1(self):
         r = row("000003.SZ", d_v1_state="first_break_today", close=8.0)
         for seg in ("S4", "S5", "S6"):

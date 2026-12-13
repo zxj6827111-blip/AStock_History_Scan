@@ -38,12 +38,12 @@
     },
     "d_v2": {
       "enabled": true,
-      "execution_mode": "signal_only",
+      "execution_mode": "live",
       "buy_segments": ["S1", "S2", "S3"],
       "per_name_weight": 5.0,
       "target_pct": 3.0,
       "stop_pct": -5.0,
-      "_note": "261213：D_V2 为 Bear +0.96%/下跌 +0.88% 正期望；旧配置约定未经确认不得自动下单，暂维持 signal_only，待用户确认后改 live"
+      "_note": "261213 启用（用户 2026-12-14 确认）：D_V2 下跌市每只 5%、Bear 每只 2.5%；非下跌/强上涨月仅观察；D 块不去重、同票同月 ≤1/2"
     }
   },
   "s5_max_total_weight": 50.0,
