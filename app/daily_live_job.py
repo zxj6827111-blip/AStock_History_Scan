@@ -179,32 +179,39 @@ _py_cache: str = ""
 
 
 def _python_for_pull(log_path: Path | None = None) -> str:
-    """选一个装了 paramiko 的解释器跑拉取（服务进程的 uv-python 可能没有）。"""
+    """选一个装了 paramiko 的解释器跑拉取（服务进程的 uv-python 可能没有）。
+
+    2026-12-14：uv 3.11 + 持久 PYTHONPATH 优先探测；探测失败不再永久缓存
+    （缓存失败值会让依赖装好后也无法自愈）。
+    """
     global _py_cache
     if _py_cache:
         return _py_cache
-    cands = [sys.executable, "/opt/homebrew/bin/python3",
+    cands = [sys.executable, TW_VENV_PYTHON, TW_UV_PYTHON, "/opt/homebrew/bin/python3",
              "/opt/homebrew/bin/python3.14", "/opt/homebrew/bin/python3.13",
              "/usr/local/bin/python3", "/usr/bin/python3"]
-    for c in cands:
-        if not c or not os.path.exists(c):
-            continue
-        try:
-            r = subprocess.run([c, "-c", "import paramiko"],
-                               capture_output=True, timeout=15)
-            if r.returncode == 0:
-                _py_cache = c
-                return c
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-    # 一个都没探到：宁可当天就在日志里写明白，也不要每晚静默 rc=1
-    # （brew 把 /opt/homebrew/bin/python3 换成没装 paramiko 的大版本踩过这个坑）
-    _py_cache = sys.executable
+    base_env = os.environ.copy()
+    env_variants = [base_env]
+    for site in (TW_DEFAULT_PYTHONPATH, TW_LEGACY_PYTHONPATH):
+        if os.path.isdir(site):
+            env_variants.append({**base_env, "PYTHONPATH": site})
+    for penv in env_variants:
+        for c in cands:
+            if not c or not os.path.exists(c):
+                continue
+            try:
+                r = subprocess.run([c, "-c", "import paramiko"],
+                                   capture_output=True, timeout=15, env=penv)
+                if r.returncode == 0:
+                    _py_cache = c
+                    return c
+            except (OSError, subprocess.TimeoutExpired):
+                continue
     if log_path is not None:
-        _log(log_path, f"未找到能 import paramiko 的 Python（试了 {len(cands)} 个），"
-                       f"退回 {sys.executable}；补一个："
-                       f"/opt/homebrew/bin/python3.14 -m pip install --user paramiko")
-    return _py_cache
+        _log(log_path, f"未找到能 import paramiko 的 Python（试了 {len(cands)} 个"
+                       f"×{len(env_variants)} 组环境），本次拉取将失败；"
+                       f"依赖自愈：python3 scripts/ensure_chain_deps.py")
+    return sys.executable
 
 
 def _mirror_dir(root: Path) -> Path:
@@ -223,9 +230,44 @@ def today_watch_actions(done: bool, target: str, prev_target: str, disabled: boo
 
 
 TW_UV_PYTHON = "/Users/zhangxingjin/.local/share/uv/python/cpython-3.11-macos-aarch64-none/bin/python3"
-TW_DEFAULT_PYTHONPATH = ("/Users/zhangxingjin/.cache/stock-analyzer/"
-                         "quality-py311-20261012/lib/python3.11/site-packages")
+# 持久 venv（2026-12-14 迁出 ~/.cache；ensure_chain_deps.py 负责自愈）
+TW_VENV_PYTHON = "/Users/zhangxingjin/.local/share/stock-analyzer/quality-py311/bin/python3"
+# 2026-12-14：依赖从 ~/.cache（会被系统清理）迁到 ~/.local/share（持久）；
+# 旧路径保留为后备探测，避免历史工具链与未更新机器立刻断掉。
+TW_DEFAULT_PYTHONPATH = ("/Users/zhangxingjin/.local/share/stock-analyzer/"
+                         "quality-py311/lib/python3.11/site-packages")
+TW_LEGACY_PYTHONPATH = ("/Users/zhangxingjin/.cache/stock-analyzer/"
+                        "quality-py311-20261012/lib/python3.11/site-packages")
 _tw_py_cache: str = ""
+_deps_checked_date: str = ""
+
+
+def _ensure_chain_deps(root: Path, log_path: Path) -> bool:
+    """每天首档前探测并自愈依赖（幂等）；成功返回 True。失败只记日志不阻断退出。"""
+    global _deps_checked_date
+    today = _now().strftime("%F")
+    if _deps_checked_date == today:
+        return True
+    script = root.parent / "scripts" / "ensure_chain_deps.py"
+    try:
+        r = subprocess.run([sys.executable, str(script)],
+                           capture_output=True, text=True, timeout=700)
+        info = {}
+        try:
+            info = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            pass
+        if info.get("ok"):
+            _deps_checked_date = today
+            if info.get("installed"):
+                _log(log_path, f"依赖自愈：已重装缺失包（{info.get('missing')} → 齐全）")
+            return True
+        _log(log_path, f"依赖自愈失败：missing={info.get('missing')} "
+                       f"err={str(info.get('error') or '')[-300:]}")
+        return False
+    except Exception as exc:  # noqa: BLE001
+        _log(log_path, f"依赖自愈异常：{type(exc).__name__}: {exc}")
+        return False
 
 
 def _today_watch_env() -> dict:
@@ -241,24 +283,35 @@ def _python_for_today_watch(cands: list[str] | None = None, env: dict | None = N
 
     8737 若不用启动器启动（如 `cd app && python3 server.py`），sys.executable 可能缺包；
     逐个探测 sys.executable 与 uv 3.11，都不行时返回空串，由调用方写明确日志。
+
+    2026-12-14 修复：探测失败**不再永久缓存**——依赖被清理后即使装上也无法自愈。
+    现在每次都尝试探测两个 PYTHONPATH（持久优先、旧缓存后备），只有成功才缓存。
     """
     global _tw_py_cache
-    if cands is None and _tw_py_cache:
+    if _tw_py_cache:
         return _tw_py_cache
     probe_env = _today_watch_env() if env is None else env
-    candidates = [sys.executable, TW_UV_PYTHON] if cands is None else list(cands)
-    for c in candidates:
-        if not c or not os.path.exists(c):
-            continue
-        try:
-            r = subprocess.run([c, "-c", "import numpy, pandas, duckdb, pyarrow"],
-                               capture_output=True, timeout=30, env=probe_env)
-            if r.returncode == 0:
-                if cands is None:
-                    _tw_py_cache = c
-                return c
-        except (OSError, subprocess.TimeoutExpired):
-            continue
+    base_env = os.environ.copy()
+    env_variants = [probe_env]
+    if env is None:
+        for site in (TW_DEFAULT_PYTHONPATH, TW_LEGACY_PYTHONPATH):
+            if os.path.isdir(site):
+                env_variants.append({**base_env, "PYTHONPATH": site})
+    candidates = ([sys.executable, TW_VENV_PYTHON, TW_UV_PYTHON]
+                  if cands is None else list(cands))
+    for penv in env_variants:
+        for c in candidates:
+            if not c or not os.path.exists(c):
+                continue
+            try:
+                r = subprocess.run([c, "-c", "import numpy, pandas, duckdb, pyarrow"],
+                                   capture_output=True, timeout=30, env=penv)
+                if r.returncode == 0:
+                    if cands is None:
+                        _tw_py_cache = c
+                    return c
+            except (OSError, subprocess.TimeoutExpired):
+                continue
     return ""
 
 
@@ -851,6 +904,8 @@ def start(root: Path) -> dict:
                                "intra_slots_done": [], "intra_last_bar": ""}
                         _save_state(state_path, cur)
                     if now.weekday() < 5:
+                        # 每天首档前自愈依赖（幂等；失败只记日志，不阻断流程）
+                        _ensure_chain_deps(root, log_path)
                         if next_intra_action(cur, now) == "run":
                             if owned or _acquire_lock(lock_path, log_path):
                                 owned = True

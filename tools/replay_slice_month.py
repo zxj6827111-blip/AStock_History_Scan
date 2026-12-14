@@ -1,4 +1,4 @@
-#!/Users/zhangxingjin/.cache/stock-analyzer/quality-py311-20261012/bin/python3
+#!/Users/zhangxingjin/.local/share/stock-analyzer/quality-py311/bin/python3
 # -*- coding: utf-8 -*-
 """Build one already-posted flow month's slice for replay (read-only inputs).
 

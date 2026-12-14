@@ -29,7 +29,7 @@ DEV = ROOT / "bazi_month_relation_tengod_dev_v1"
 MAIN_DB = ROOT / "bazi_month_relation_local_v1/database/bazi_month_relation_local_v1.sqlite"
 CAL = ROOT / "batches/20261016T174105-ff8959dd37/calendar_snapshot.csv"
 WORK = DEV / "work" / "rollover"
-PY311 = "/Users/zhangxingjin/.cache/stock-analyzer/quality-py311-20261012/bin/python3"
+PY311 = "/Users/zhangxingjin/.local/share/stock-analyzer/quality-py311/bin/python3"
 #: 连 NAS 的阶段（源刷新 / ETF 源）需要 paramiko。/tmp 里的临时 venv 一重启就没，
 #: 那条链就是这么哑掉的，所以这里逐个探稳定解释器而不是写死一个临时路径。
 NAS_PY_CANDS = ("/opt/homebrew/bin/python3.14", "/opt/homebrew/bin/python3",

@@ -5,7 +5,7 @@ set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PORT="${BAZI_PORT:-8737}"
 
-export PYTHONPATH="${PYTHONPATH:-/Users/zhangxingjin/.cache/stock-analyzer/quality-py311-20261012/lib/python3.11/site-packages}"
+export PYTHONPATH="${PYTHONPATH:-/Users/zhangxingjin/.local/share/stock-analyzer/quality-py311/lib/python3.11/site-packages}"
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-/tmp/pyc_ui}"
 
 PY=""

@@ -1,4 +1,4 @@
-#!/Users/zhangxingjin/.cache/stock-analyzer/quality-py311-20261012/bin/python3
+#!/Users/zhangxingjin/.local/share/stock-analyzer/quality-py311/bin/python3
 # -*- coding: utf-8 -*-
 """SINGLE ENTRY POINT for posting one flow month (流月) into the local relation library.
 
