@@ -196,13 +196,13 @@ class TestPaperStaticContract(unittest.TestCase):
         html = (static / "paper.html").read_text(encoding="utf-8")
         js = (static / "paper.js").read_text(encoding="utf-8")
         for text in ("pp-market", "可卖", "数据时间", "成本（未含费）",
-                     "止损（盘后）", "费用明细", "计划动作", "D_V2 在 Bear/下跌市自动下单",
+                     "止损（盘后）", "费用明细", "计划动作", "A_V2 在 Bear/下跌市自动下单",
                      "人工干预", "人工建仓", "减仓 / 清仓", "人工订单二次确认",
                      "我确认覆盖当前段位", "买入方式", "pp-buy-price", "pp-buy-qty"):
             self.assertIn(text, html)
         for text in ("本地模拟", "realized_pnl", "total_fees", "sellable_qty",
                      "ref_deviation_pct", "pp-plan-details", "收盘确认补仓",
-                     "positionQuoteTime", "D_V2观察（不下单）", "本段禁买 / 禁补仓",
+                     "positionQuoteTime", "A_V2观察（不下单）", "本段禁买 / 禁补仓",
                      "演练（未下单）", "methodology_review", "manual_orders_recent",
                      "preview_token", "client_token", "X-Paper-Request", "人工覆盖",
                      "syncBuyMode", "NO_CURRENT_QUOTE", "price_label"):
