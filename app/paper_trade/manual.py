@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, local_match, signals, store
+import survivor_naming as N
 
 _CODE_RE = re.compile(r"^(\d{6})\.(SH|SZ)$")
 _CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -202,6 +203,7 @@ def latest_report() -> dict | None:
             except (OSError, ValueError):
                 continue
             if rep.get("schema") == "survivor_report_v1" and rep.get("rows"):
+                rep = N.normalize_report(rep)
                 rep["_source_file"] = p.name
                 return rep
     return None

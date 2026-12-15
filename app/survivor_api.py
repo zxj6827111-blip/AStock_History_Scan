@@ -17,6 +17,9 @@ SURVIVOR_DIR = Path(os.environ.get("BAZI_SURVIVOR_DIR",
 SLOT_RE = re.compile(r"^survivor_(\d{4}-\d{2}-\d{2})_(\d{4})_([A-Z]+)\.json$")
 
 
+import survivor_naming as N
+
+
 class SurvivorUnavailable(Exception):
     """报告产物缺失（503）。"""
 
@@ -42,7 +45,7 @@ def _read_json(path: Path) -> dict:
 
 
 def latest() -> dict:
-    rep = _read_json(_report_dir() / "latest.json")
+    rep = N.normalize_report(_read_json(_report_dir() / "latest.json"))
     rep["slots_today"] = _slots_of(rep.get("asof_date") or "")
     return rep
 
@@ -86,7 +89,8 @@ def slot(q: dict) -> dict:
     if not (re.match(r"^\d{4}-\d{2}-\d{2}$", date_str)
             and re.match(r"^\d{4}$", hhmm) and re.match(r"^[A-Z]+$", session)):
         raise SurvivorError("参数需 date=YYYY-MM-DD&hhmm=HHMM&session=SESSION")
-    return _read_json(_report_dir() / f"survivor_{date_str}_{hhmm}_{session}.json")
+    return N.normalize_report(_read_json(
+        _report_dir() / f"survivor_{date_str}_{hhmm}_{session}.json"))
 
 
 def export_md(q: dict) -> tuple[bytes, str]:

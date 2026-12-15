@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  const UI_VERSION = "UI v1.9.11 · 2026-12-14";
+  const UI_VERSION = "UI v1.9.12 · 2026-12-15";
   const LAST_STOCK_KEY = "bazi_last_stock";
   const CROSS_CACHE_KEY = "bazi_cross_status_v1";
   const CROSS_TTL_MS = 45000;
@@ -142,7 +142,7 @@
       ts: Date.now(),
       survivor: {
         available: false, asof_date: "", asof_time: "", session: "",
-        month_id: "", pillar: "", pool: 0, execB8: 0, noChaseB8: 0,
+        month_id: "", pillar: "", pool: 0, execD8: 0, noChaseD8: 0,
         bWatch: 0, holdings: 0, byCode: {},
       },
       paper: {
@@ -167,19 +167,20 @@
       sv.holdings = Object.keys(holdingMap).length;
       svRep.rows.forEach((r) => {
         if (!r || !r.code) return;
-        if (r.group === "B") {
-          if (r.no_chase) sv.noChaseB8 += 1;
-          else sv.execB8 += 1;
+        if (r.group === "D") {
+          if (r.no_chase) sv.noChaseD8 += 1;
+          else sv.execD8 += 1;
         }
-        if (r.b_tier) sv.bWatch += 1;
+        if (r.d_tier || r.b_tier) sv.bWatch += 1;
         sv.byCode[r.code] = {
           code: r.code,
           name: r.name || "",
           group: r.group || "",
-          b_tier: r.b_tier || "",
+          d_tier: r.d_tier || r.b_tier || "",
+          b_tier: r.d_tier || r.b_tier || "",
           no_chase: !!r.no_chase,
-          d_v1_state: r.d_v1_state || "",
-          d_v2_signal: !!r.d_v2_signal,
+          a_v1_state: r.a_v1_state || r.d_v1_state || "",
+          a_v2_signal: !!(r.a_v2_signal || r.d_v2_signal),
           mtd_pct: r.mtd_pct,
           mtm_pct: r.mtm_pct,
           cross: r.cross || "",
@@ -244,11 +245,11 @@
     const pp = st.paper || {};
     document.querySelectorAll('[data-nav-badge="survivor"]').forEach((el) => {
       if (!sv.available) { el.classList.add("hidden"); return; }
-      const txt = sv.execB8 > 0 ? `B8·${sv.execB8}` : (sv.bWatch > 0 ? `观·${sv.bWatch}` : `${sv.pool}池`);
+      const txt = sv.execD8 > 0 ? `D8·${sv.execD8}` : (sv.bWatch > 0 ? `观·${sv.bWatch}` : `${sv.pool}池`);
       el.textContent = txt;
-      el.classList.toggle("is-hot", sv.execB8 > 0);
+      el.classList.toggle("is-hot", sv.execD8 > 0);
       el.classList.remove("hidden");
-      el.title = `生存者最新（${sv.asof_date}）：可执行B8 ${sv.execB8} / 不追 ${sv.noChaseB8} / B观察带 ${sv.bWatch} / 全池 ${sv.pool}`;
+      el.title = `生存者最新（${sv.asof_date}）：可执行D8 ${sv.execD8} / 不追 ${sv.noChaseD8} / D观察带 ${sv.bWatch} / 全池 ${sv.pool}`;
     });
     document.querySelectorAll('[data-nav-badge="paper"]').forEach((el) => {
       if (!pp.available) { el.classList.add("hidden"); return; }
@@ -307,17 +308,18 @@
     if (svRow && opts.includeSurvivor !== false) {
       let lbl = "生存者池";
       let cls = "xm-sv-d";
-      if (svRow.group === "B") {
-        lbl = svRow.no_chase ? "B8·不追" : "生存者·B8";
+      const tier = svRow.d_tier || svRow.b_tier;
+      if (svRow.group === "D") {
+        lbl = svRow.no_chase ? "D8·不追" : "生存者·D8";
         cls = svRow.no_chase ? "xm-sv-watch" : "xm-sv-b";
-      } else if (svRow.b_tier) {
-        lbl = `观察·${svRow.b_tier}`;
+      } else if (tier) {
+        lbl = `观察·${tier}`;
         cls = "xm-sv-watch";
-      } else if (svRow.group === "C" || svRow.group === "A-other") {
-        lbl = svRow.group === "C" ? "生存者·C" : "生存者·A";
+      } else if (svRow.group === "C" || svRow.group === "B-other" || svRow.group === "A-other") {
+        lbl = svRow.group === "C" ? "生存者·C" : "生存者·B";
         cls = "xm-sv-a";
-      } else if (svRow.d_v2_signal) {
-        lbl = "D_V2";
+      } else if (svRow.a_v2_signal || svRow.d_v2_signal) {
+        lbl = "A_V2";
       }
       out.push(
         `<a class="xm-badge ${cls}" href="/survivor?code=${encodeURIComponent(code)}" ` +

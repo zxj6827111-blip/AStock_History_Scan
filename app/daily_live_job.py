@@ -606,7 +606,7 @@ def _run_survivor_report(root: Path, log_path: Path, trigger: str = "") -> None:
                            f"{paper_res.get('plan_id') or ''}")
         except Exception as exc:  # noqa: BLE001
             _log(log_path, f"模拟盘定稿异常（不影响主流程）：{type(exc).__name__}: {exc}")
-    # 模拟盘盘中试探：INTRADAY 档在连续竞价时段出现 B8 新买信号 → 1/3 试探
+    # 模拟盘盘中试探：INTRADAY 档在连续竞价时段出现 D8 新买信号 → 1/3 试探
     # （报告 S3 打法：盘中试探、收盘确认后由 PM 计划补满）
     if paper_engine is not None and trigger == "INTRADAY" and not gen_failed:
         try:

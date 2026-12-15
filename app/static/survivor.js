@@ -109,7 +109,7 @@
           `<a class="sv-mini-act" href="/paper?manual=sell&code=${encodeURIComponent(code)}" ` +
           `title="跳转模拟盘预填减仓/清仓（仍须预览并二次确认）">模拟减仓↗</a>`
         );
-      } else if (!pos && r.group === "B" && !r.no_chase && !r.cross_day_chase) {
+      } else if (!pos && r.group === "D" && !r.no_chase && !r.cross_day_chase) {
         badges.push(
           `<a class="sv-mini-act" href="/paper?manual=buy&code=${encodeURIComponent(code)}" ` +
           `title="跳转模拟盘预填建仓（仍须预览并二次确认）">模拟建仓↗</a>`
@@ -126,8 +126,25 @@
   }
 
   function groupBadge(g) {
-    const label = g === "A-other" ? "A" : (g === "B" ? "B8" : (g || "—"));
+    const label = g === "B-other" ? "B" : (g === "D" ? "D8" : (g || "—"));
     return `<span class="sv-badge g-${esc(g || "")}">${esc(label)}</span>`;
+  }
+
+  /* 261213-v1 字段兼容：新报告用 d_tier、a_v1_state / a_v1_* 字段、a_v2_signal、
+     d_watch、d_rule、d_review、d_failures；旧归档（261213 及以前，API 已归一化）
+     也保留同一新名，这里仍做兜底读取。 */
+  function rowTier(r) { return r.d_tier || r.b_tier || ""; }
+  function rowTierAction(r) { return r.d_tier_action || r.b_tier_action || ""; }
+  function repA1(rep) { return rep.a_v1 || rep.d_v1 || []; }
+  function repA2(rep) { return rep.a_v2 || rep.d_v2 || []; }
+  function repDWatch(rep) { return rep.d_watch || rep.b_watch || []; }
+  function repDCount(rep) {
+    const c = (rep && rep.counts) || {};
+    return c.D_watch ?? c.B_watch ?? 0;
+  }
+  function repDRule(rep) {
+    const seg = (rep && rep.current_segment) || {};
+    return seg.d_rule || seg.b_rule || "";
   }
 
   /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 与 261213 全程金叉/水下/金叉日>7% 标记。 */
@@ -198,7 +215,145 @@
     return body;
   }
 
+  /* 261213-v1 旧归档兜底归一化（API 未重启/旧缓存时也能按新命名渲染；幂等） */
+  const _LEGACY_GROUP = { A: "B", B: "D", C: "C", D: "A", "A-other": "B-other" };
+  const _LEGACY_TIER = { B8: "D8", B7: "D7", B5: "D5", B3: "D3" };
+  function _normTxt(t) {
+    if (typeof t !== "string" || !t) return t;
+    return t
+      .replace(/S3_D_rebound/g, "S3_A_rebound")
+      .replace(/S3_B8/g, "S3_D8").replace(/S2_B/g, "S2_D")
+      .replace(/D_V1/g, "A_V1").replace(/D_V2/g, "A_V2")
+      .replace(/A-other/g, "B-other")
+      .replace(/B观察带/g, "D观察带").replace(/B 观察带/g, "D 观察带")
+      .replace(/D非生存者/g, "A非生存者").replace(/D 非生存者/g, "A 非生存者")
+      .replace(/A生存者/g, "B生存者").replace(/A 生存者/g, "B 生存者")
+      .replace(/B强确认/g, "D强确认").replace(/B 强确认/g, "D 强确认")
+      .replace(/(^|[^A-Za-z0-9_])B([8753])(?![A-Za-z0-9_])/g, "$1D$2");
+  }
+  function _normCounts(c) {
+    if (!c || typeof c !== "object") return c;
+    if (c.B !== undefined && c["B-other"] !== undefined && c.A !== undefined && c.D !== undefined
+        && c.D8 !== undefined && c["A-other"] === undefined) return c;
+    const out = {};
+    for (const [k, v] of Object.entries(c)) {
+      const nk = (k === "A") ? "B" : (k === "B") ? "D" : (k === "A-other") ? "B-other"
+        : (k === "B8") ? "D8" : (k === "B7") ? "D7" : (k === "B5") ? "D5" : (k === "B3") ? "D3"
+        : (k === "B8_no_chase") ? "D8_no_chase" : (k === "B8_cross_chase") ? "D8_cross_chase"
+        : (k === "B_watch") ? "D_watch" : (k === "D_V1") ? "A_V1" : (k === "D_V2") ? "A_V2" : k;
+      out[nk] = v;
+    }
+    if (out.B === undefined) out.B = (out.D || 0) + (out.C || 0) + (out["B-other"] || 0);
+    return out;
+  }
+  function normalizeReport(rep) {
+    if (!rep || typeof rep !== "object" || rep.methodology_version === "261213-v1") return rep;
+    const out = Object.assign({}, rep);
+    const mg = (g) => (_LEGACY_GROUP[g] || g);
+    const mt = (t) => (_LEGACY_TIER[t] || t);
+    if (Array.isArray(out.rows)) {
+      out.rows = out.rows.map((r) => {
+        if (!r || typeof r !== "object") return r;
+        const q = Object.assign({}, r);
+        q.group = mg(r.group);
+        if ("b_tier" in r && !("d_tier" in r)) { q.d_tier = mt(r.b_tier); delete q.b_tier; }
+        if ("b_tier_action" in r && !("d_tier_action" in r)) { q.d_tier_action = r.b_tier_action; delete q.b_tier_action; }
+        if ("d_v1_state" in r && !("a_v1_state" in r)) {
+          for (const k of ["state", "trigger_date", "trigger_close", "buy_ref", "pnl", "stop", "target"]) {
+            if ("d_v1_" + k in r) { q["a_v1_" + k] = r["d_v1_" + k]; delete q["d_v1_" + k]; }
+          }
+        }
+        if ("d_v2_signal" in r && !("a_v2_signal" in r)) { q.a_v2_signal = r.d_v2_signal; delete q.d_v2_signal; }
+        return q;
+      });
+    }
+    out.counts = _normCounts(out.counts);
+    if (Array.isArray(out.b_watch) && !Array.isArray(out.d_watch)) {
+      out.d_watch = out.b_watch.map((r) => {
+        const q = Object.assign({}, r);
+        if ("b_tier" in q && !("d_tier" in q)) { q.d_tier = mt(q.b_tier); delete q.b_tier; }
+        if ("b_tier_action" in q && !("d_tier_action" in q)) { q.d_tier_action = q.b_tier_action; delete q.b_tier_action; }
+        return q;
+      });
+      delete out.b_watch;
+    }
+    if (out.b_tier_note && !out.d_tier_note) { out.d_tier_note = _normTxt(out.b_tier_note); delete out.b_tier_note; }
+    if (!out.a_v1 && out.d_v1) out.a_v1 = out.d_v1;
+    if (!out.a_v2 && out.d_v2) out.a_v2 = out.d_v2;
+    if (out.a_v1) out.a_v1 = out.a_v1.map((r) => {
+      const q = Object.assign({}, r);
+      if ("d_v1_state" in q && !("a_v1_state" in q)) { q.a_v1_state = q.d_v1_state; delete q.d_v1_state; }
+      return q;
+    });
+    if (out.current_segment && out.current_segment.b_rule && !out.current_segment.d_rule) {
+      out.current_segment = Object.assign({}, out.current_segment, {
+        d_rule: _normTxt(out.current_segment.b_rule),
+        action: _normTxt(out.current_segment.action),
+      });
+    }
+    if (out.daily_summary && typeof out.daily_summary === "object") {
+      const ds = Object.assign({}, out.daily_summary);
+      const mapCnt = (c) => _normCounts(c);
+      if (ds.first_counts) ds.first_counts = mapCnt(ds.first_counts);
+      if (ds.close_counts) ds.close_counts = mapCnt(ds.close_counts);
+      if (ds.intraday_delta) ds.intraday_delta = mapCnt(ds.intraday_delta);
+      const prev = ds.previous_day && Object.assign({}, ds.previous_day);
+      if (prev) {
+        if (prev.counts) prev.counts = mapCnt(prev.counts);
+        if (prev.count_delta) prev.count_delta = mapCnt(prev.count_delta);
+        if (Array.isArray(prev.group_changes)) prev.group_changes = prev.group_changes.map((c) =>
+          Object.assign({}, c, { from: mg(c.from), to: mg(c.to) }));
+        if (Array.isArray(prev.tier_changes)) prev.tier_changes = prev.tier_changes.map((c) =>
+          Object.assign({}, c, { from: mt(c.from), to: mt(c.to) }));
+        ds.previous_day = prev;
+      }
+      if (Array.isArray(ds.timeline)) ds.timeline = ds.timeline.map((p) => {
+        const q = Object.assign({}, p);
+        if (q.counts) q.counts = mapCnt(q.counts);
+        if (Array.isArray(q.changes)) q.changes = q.changes.map((c) =>
+          Object.assign({}, c, { from: mg(c.from), to: mg(c.to) }));
+        return q;
+      });
+      const mapPathItem = (p) => {
+        const q = Object.assign({}, p);
+        if (q.prev_day_group) q.prev_day_group = mg(q.prev_day_group);
+        if (q.first_group) q.first_group = mg(q.first_group);
+        if (q.close_group) q.close_group = mg(q.close_group);
+        if (Array.isArray(q.events)) q.events = q.events.map((e) =>
+          Object.assign({}, e, { from: mg(e.from), to: mg(e.to) }));
+        if (typeof q.path === "string") q.path = q.path.replace(/(^|[^A-Za-z0-9_/-])([ABCD])(?![A-Za-z0-9_-])/g,
+          (m, pre, g) => pre + ({ A: "B", B: "D", C: "C", D: "A" }[g] || g));
+        if (typeof q.read === "string") q.read = _normTxt(q.read);
+        return q;
+      };
+      for (const key of ["stock_paths", "b_failures", "d_failures", "survivor_failures"]) {
+        if (Array.isArray(ds[key])) ds[key] = ds[key].map(mapPathItem);
+      }
+      if (Array.isArray(ds.b_review) && !Array.isArray(ds.d_review)) {
+        ds.d_review = ds.b_review.map((b) => Object.assign({}, b, {
+          first_d_time: b.first_b_time, d_slot_count: b.b_slot_count,
+          prev_day_group: mg(b.prev_day_group),
+        }));
+        delete ds.b_review;
+      } else if (Array.isArray(ds.d_review)) {
+        ds.d_review = ds.d_review.map((b) => Object.assign({}, b, { prev_day_group: mg(b.prev_day_group) }));
+      }
+      if (Array.isArray(ds.b_failures) && Array.isArray(ds.d_failures)) delete ds.b_failures;
+      ds.b_failures = ds.d_failures || ds.b_failures;
+      if (ds.next_stage && typeof ds.next_stage === "object") {
+        const ns = Object.assign({}, ds.next_stage);
+        if (ns.b_rule && !ns.d_rule) ns.d_rule = _normTxt(ns.b_rule);
+        if (typeof ns.action === "string") ns.action = _normTxt(ns.action);
+        ds.next_stage = ns;
+      }
+      out.daily_summary = ds;
+    }
+    out.methodology_version = "261213-v1";
+    return out;
+  }
+
   function rememberGood(report, slots, mode) {
+    report = normalizeReport(report);
     S.report = report;
     S.slots = slots || [];
     S.mode = mode;
@@ -600,6 +755,8 @@
   /* ---------- 渲染 ---------- */
 
   function render(rep) {
+    rep = normalizeReport(rep);
+    S.report = rep;
     renderHeader(rep);
     renderDecision(rep);
     renderTopMovers(rep);
@@ -621,9 +778,9 @@
   function syncSectionNav(rep) {
     const rows = rep.rows || [];
     const holdings = rep.s1_holdings || [];
-    const bRows = rows.filter((r) => r.group === "B");
-    const v1 = rep.d_v1 || [];
-    const v2 = rep.d_v2 || [];
+    const bRows = rows.filter((r) => r.group === "D");
+    const v1 = repA1(rep);
+    const v2 = repA2(rep);
     const setCnt = (id, n) => { const el = $(id); if (el) el.textContent = n > 0 ? `(${n})` : ""; };
     setCnt("nav-cnt-hold", holdings.length);
     setCnt("nav-cnt-b8", bRows.length);
@@ -766,8 +923,8 @@
 
     const rows = rep.rows || [];
     $("head-meta").textContent =
-      `${rep.asof_date || ""}${hhmm ? " " + hhmm : ""} · B8 ${c.B ?? 0}` +
-      ` · B观察带 ${c.B_watch ?? 0} · 观察 ${(c.C ?? 0) + (c["A-other"] ?? 0)} · 全池 ${rows.length}`;
+      `${rep.asof_date || ""}${hhmm ? " " + hhmm : ""} · D8 ${c.D ?? 0}` +
+      ` · D观察带 ${repDCount(rep)} · 观察 ${(c.C ?? 0) + (c["B-other"] ?? 0)} · 全池 ${rows.length}`;
   }
 
   function renderDecision(rep) {
@@ -789,21 +946,22 @@
     $("seg-action").innerHTML = (parts.length ? parts : ["—"])
       .map((p) => `<li>${esc(p)}</li>`).join("");
 
-    const bAll = rows.filter((r) => r.group === "B");
+    const bAll = rows.filter((r) => r.group === "D");
     const bExec = bAll.filter((r) => !r.no_chase && !r.cross_day_chase).length;
     const bNoChase = bAll.filter((r) => r.no_chase).length;
     const bCrossChase = bAll.filter((r) => !r.no_chase && r.cross_day_chase).length;
-    const bWatchN = Array.isArray(rep.b_watch) ? rep.b_watch.length : rows.filter((r) => !!r.b_tier).length;
+    const dWatchArr = repDWatch(rep);
+    const bWatchN = Array.isArray(dWatchArr) ? dWatchArr.length : rows.filter((r) => !!rowTier(r)).length;
     $("m-b").innerHTML = `${bExec}<small>只可执行</small>`;
     if ($("m-b-detail")) {
       const skipParts = [];
       if (bNoChase) skipParts.push(`${bNoChase} 只 >15% 不追`);
       if (bCrossChase) skipParts.push(`${bCrossChase} 只金叉日>7% 回避`);
       $("m-b-detail").textContent = bAll.length
-        ? `B8 共 ${bAll.length} 只${skipParts.length ? `（含 ${skipParts.join("、")}）` : ""} · B观察带 ${bWatchN} 只`
-        : `当前无 B8 · B观察带 ${bWatchN} 只`;
+        ? `D8 共 ${bAll.length} 只${skipParts.length ? `（含 ${skipParts.join("、")}）` : ""} · D观察带 ${bWatchN} 只`
+        : `当前无 D8 · D观察带 ${bWatchN} 只`;
     }
-    $("m-watch").innerHTML = `${(c.C ?? 0) + (c["A-other"] ?? 0)}<small>只</small>`;
+    $("m-watch").innerHTML = `${(c.C ?? 0) + (c["B-other"] ?? 0)}<small>只</small>`;
     $("m-stop").innerHTML = `${triggered.length}<small>只</small>`;
     $("m-stop-card").classList.toggle("risk", triggered.length > 0);
     $("m-stop-detail").textContent = holdings.length
@@ -918,33 +1076,39 @@
   }
 
   function renderB(rep) {
-    const rows = (rep.rows || []).filter((r) => r.group === "B");
+    const rows = (rep.rows || []).filter((r) => r.group === "D");
     $("b-body").innerHTML = rows.map(bRow).join("");
     setEmpty($("b-table"), $("b-empty"), !rows.length,
-      S.report ? "当前没有可执行的 B8 股票" : "报告暂不可用");
+      S.report ? "当前没有可执行的 D8 股票" : "报告暂不可用");
     const nc = rows.filter((r) => r.no_chase).length;
     const cc = rows.filter((r) => !r.no_chase && r.cross_day_chase).length;
     const skipNotes = [];
     if (nc) skipNotes.push(`${nc} 不追`);
     if (cc) skipNotes.push(`${cc} 金叉日>7%回避`);
-    setChip($("b-chip"), skipNotes.length ? `B8 ${rows.length} 只 · ${skipNotes.join(" · ")}` : `B8 ${rows.length} 只`,
+    setChip($("b-chip"), skipNotes.length ? `D8 ${rows.length} 只 · ${skipNotes.join(" · ")}` : `D8 ${rows.length} 只`,
       rows.length ? "info" : "");
     $("modeb-note").textContent = skipNotes.length
-      ? `仅 B8 执行（${skipNotes.join("，")}）`
-      : "仅 B8 执行 · 优先水下金叉 · B7/B5/B3 只观察";
-    $("b-rule").textContent = (rep.current_segment || {}).b_rule || "";
+      ? `仅 D8 执行（${skipNotes.join("，")}）`
+      : "仅 D8 执行 · 优先水下金叉 · D7/D5/D3 只观察";
+    $("b-rule").textContent = repDRule(rep);
   }
 
   function dV1Row(r) {
-    const bought = r.d_v1_state === "buy_today";
+    const stt = r.a_v1_state || r.d_v1_state;
+    const bought = stt === "buy_today";
     const status = bought ? "今日开盘已触发" : "今日首次跌破";
-    const buy = bought ? num(r.d_v1_buy_ref) : "明日开盘";
-    const pnl = bought ? changeHtml(r.d_v1_pnl) : "—";
-    const stop = r.d_v1_stop != null ? num(r.d_v1_stop) : "—";
-    const target = r.d_v1_target != null ? num(r.d_v1_target) : "—";
+    const buyRef = r.a_v1_buy_ref ?? r.d_v1_buy_ref;
+    const pnlV = r.a_v1_pnl ?? r.d_v1_pnl;
+    const stopV = r.a_v1_stop ?? r.d_v1_stop;
+    const tgtV = r.a_v1_target ?? r.d_v1_target;
+    const trigDate = r.a_v1_trigger_date || r.d_v1_trigger_date;
+    const buy = bought ? num(buyRef) : "明日开盘";
+    const pnl = bought ? changeHtml(pnlV) : "—";
+    const stop = stopV != null ? num(stopV) : "—";
+    const target = tgtV != null ? num(tgtV) : "—";
     const action = bought ? "已买（半仓；ST 再半）" : "明日开盘买（半仓；ST 再半）";
     return `<tr>${stockCell(r)}<td>${esc(status)}</td>` +
-      `<td>${esc(r.d_v1_trigger_date || "—")}</td>` +
+      `<td>${esc(trigDate || "—")}</td>` +
       `<td class="sv-num">${buy}</td><td class="sv-num">${num(r.close)}</td>` +
       `<td class="sv-num">${pnl}</td><td class="sv-num">${stop}</td>` +
       `<td class="sv-num">${target}</td><td>${esc(action)}</td></tr>`;
@@ -960,26 +1124,27 @@
 
   function renderDReversal(rep) {
     const card = $("d-reversal-card");
-    const has = rep && (rep.d_v1 !== undefined || rep.d_v2 !== undefined);
+    const has = rep && (rep.a_v1 !== undefined || rep.a_v2 !== undefined
+      || rep.d_v1 !== undefined || rep.d_v2 !== undefined);
     card.classList.toggle("hidden", !has);
     if (!has) return;
-    const v1 = rep.d_v1 || [];
-    const v2 = rep.d_v2 || [];
+    const v1 = repA1(rep);
+    const v2 = repA2(rep);
     card.classList.toggle("sv-card-compact", !v1.length && !v2.length);
-    setChip($("d-reversal-chip"), `V1 ${v1.length} · V2 ${v2.length}`,
+    setChip($("d-reversal-chip"), `A_V1 ${v1.length} · A_V2 ${v2.length}`,
       (v1.length || v2.length) ? "info" : "");
     const rc = rep.research_constants || {};
     $("d-reversal-note").textContent =
-      [rc.d_v1_stats, rc.d_v2_stats].filter(Boolean).join(" ");
+      [rc.a_v1_stats || rc.d_v1_stats, rc.a_v2_stats || rc.d_v2_stats].filter(Boolean).join(" ");
     $("d-v1-body").innerHTML = v1.map(dV1Row).join("");
-    setEmpty($("d-v1-table"), $("d-v1-empty"), !v1.length, "今日无 V1 触发");
+    setEmpty($("d-v1-table"), $("d-v1-empty"), !v1.length, "今日无 A_V1 触发");
     $("d-v2-body").innerHTML = v2.map(dV2Row).join("");
-    setEmpty($("d-v2-table"), $("d-v2-empty"), !v2.length, "今日无 V2 信号");
+    setEmpty($("d-v2-table"), $("d-v2-empty"), !v2.length, "今日无 A_V2 信号");
   }
 
   /* ---------- 日报全天汇总（仅 PM/EOD 且带 daily_summary；INTRADAY/AM 隐藏） ---------- */
 
-  const COUNT_KEYS = ["A", "B", "C", "A-other", "D"];
+  const COUNT_KEYS = ["B", "D", "C", "B-other", "A"];
   const DAILY_STATUS = {
     ok: { label: "覆盖完整", variant: "ok" },
     partial: { label: "部分汇总", variant: "warn" },
@@ -993,7 +1158,7 @@
   }
 
   function dailyGroupLabel(g) {
-    return g === "A-other" ? "A" : (g || "—");
+    return g === "B-other" ? "B" : (g || "—");
   }
 
   function dailyReadHtml(read) {
@@ -1030,16 +1195,19 @@
     covParts.push("收盘 1 档");
     $("daily-coverage-sub").textContent = `${ds.asof_date || "—"}：${covParts.join(" + ")}`;
 
-    const cc = ds.close_counts || {};
+    const cc = ds.close_counts && ds.close_counts.B !== undefined ? ds.close_counts
+      : { B: ((ds.close_counts || {}).B ?? 0) + ((ds.close_counts || {}).C ?? 0) + ((ds.close_counts || {})["A-other"] ?? 0),
+          D: (ds.close_counts || {}).B ?? 0, C: (ds.close_counts || {}).C ?? 0,
+          "B-other": (ds.close_counts || {})["A-other"] ?? 0, A: (ds.close_counts || {}).D ?? 0 };
     const prevDay = ds.previous_day || {};
     const pd = prevDay.count_delta;
     const prevLabel = prevDay.date ? `较 ${prevDay.date} 日终` : "无日环比";
     const metrics = [
-      { k: "A 生存者", v: cc.A, d: pd ? `${prevLabel} ${fmtDelta(pd.A)}` : prevLabel },
-      { k: "B 强确认", v: cc.B, d: pd ? `${prevLabel} ${fmtDelta(pd.B)}` : "" },
-      { k: "C 早段弹簧", v: cc.C, d: pd ? `${prevLabel} ${fmtDelta(pd.C)}` : "" },
-      { k: "A-其他", v: cc["A-other"], d: pd ? `${prevLabel} ${fmtDelta(pd["A-other"])}` : "" },
-      { k: "D 非生存者", v: cc.D, d: pd ? `${prevLabel} ${fmtDelta(pd.D)}` : "" },
+      { k: "B 生存者", v: cc.B, d: pd ? `${prevLabel} ${fmtDelta(pd.B)}` : `${prevLabel} ${fmtDelta(0)}` },
+      { k: "D 强确认", v: cc.D, d: pd ? `${prevLabel} ${fmtDelta(pd.D)}` : `${prevLabel} ${fmtDelta(0)}` },
+      { k: "C 早段弹簧", v: cc.C, d: pd ? `${prevLabel} ${fmtDelta(pd.C)}` : `${prevLabel} ${fmtDelta(0)}` },
+      { k: "B-其他", v: cc["B-other"], d: pd ? `${prevLabel} ${fmtDelta(pd["B-other"])}` : `${prevLabel} ${fmtDelta(0)}` },
+      { k: "A 非生存者", v: cc.A, d: pd ? `${prevLabel} ${fmtDelta(pd.A)}` : "" },
     ];
     $("daily-metrics").innerHTML = metrics.map((m) =>
       `<div class="sv-metric"><span class="k">${esc(m.k)}</span>` +
@@ -1048,7 +1216,7 @@
 
     const tcs = prevDay.tier_changes || [];
     $("daily-tier").textContent = tcs.length
-      ? "B 档位变化：" + tcs.map((c) =>
+      ? "D 档位变化：" + tcs.map((c) =>
         `${c.name}${c.from || "—"}→${c.to || "—"}`).join("；")
       : "";
     $("daily-tier").classList.toggle("hidden", !tcs.length);
@@ -1086,16 +1254,16 @@
     setEmpty($("daily-paths-table"), $("daily-paths-empty"), !paths.length,
       ds.status === "snapshot_only" ? "仅收盘快照，无法还原全天过程" : "全天分组无变化");
 
-    const br = ds.b_review || [];
+    const br = ds.d_review || ds.b_review || [];
     $("daily-b-body").innerHTML = br.map((b) =>
       `<tr>${stockCell(b)}` +
       `<td data-label="昨日日终">${esc(dailyGroupLabel(b.prev_day_group))}</td>` +
-      `<td data-label="首次观测到 B">${esc(b.first_b_time || "—")}</td>` +
-      `<td class="sv-num" data-label="在B档数">${b.b_slot_count ?? "—"}/${b.total_slots ?? "—"}</td>` +
+      `<td data-label="首次观测到 D">${esc(b.first_d_time || b.first_b_time || "—")}</td>` +
+      `<td class="sv-num" data-label="在D档数">${b.d_slot_count ?? b.b_slot_count ?? "—"}/${b.total_slots ?? "—"}</td>` +
       `<td data-label="状态">${esc(b.status || "—")}</td></tr>`).join("");
     $("daily-b-fold").classList.toggle("hidden", !br.length);
 
-    const fails = [...(ds.b_failures || [])];
+    const fails = [...(ds.d_failures || ds.b_failures || [])];
     (ds.survivor_failures || []).forEach((f) => {
       if (!fails.some((x) => x.code === f.code)) fails.push(f);
     });
@@ -1112,7 +1280,7 @@
     const nrange = nseg.start ? `（${nseg.start} ~ ${nseg.end}）` : "";
     $("daily-next-text").innerHTML =
       `<b>${esc(ns.title || "—")}${esc(nrange)}</b> — ${esc(ns.action || "—")}` +
-      (ns.b_rule ? `<div class="sv-mini">${esc(ns.b_rule)}</div>` : "");
+      ((ns.d_rule || ns.b_rule) ? `<div class="sv-mini">${esc(ns.d_rule || ns.b_rule)}</div>` : "");
 
     const warns = ds.input_warnings || [];
     $("daily-warn-fold").classList.toggle("hidden", !warns.length);
@@ -1157,13 +1325,14 @@
   function listRows(rep) {
     const rows = rep.rows || [];
     let out;
-    if (S.list === "watch") out = rows.filter((r) => r.group === "C" || r.group === "A-other");
+    if (S.list === "watch") out = rows.filter((r) => r.group === "C" || r.group === "B-other");
     else if (S.list === "bwatch") {
-      out = Array.isArray(rep.b_watch) && rep.b_watch.length
-        ? rep.b_watch
-        : rows.filter((r) => !!r.b_tier);
+      const dw = repDWatch(rep);
+      out = Array.isArray(dw) && dw.length
+        ? dw
+        : rows.filter((r) => !!rowTier(r));
     }
-    else if (S.list === "nearD") out = rows.filter((r) => r.group === "D").slice(0, 8);
+    else if (S.list === "nearD") out = rows.filter((r) => r.group === "A").slice(0, 8);
     else out = rows;
     const q = S.query.trim().toLowerCase();
     if (!q) return out;
@@ -1173,12 +1342,12 @@
 
   function listRow(r) {
     let advice;
-    if (r.b_tier) {
-      advice = `<span class="sv-badge">${esc(r.b_tier)}</span> ` +
-        `<span>${esc(r.b_tier_action || "观察")}</span>` +
+    if (rowTier(r)) {
+      advice = `<span class="sv-badge">${esc(rowTier(r))}</span> ` +
+        `<span>${esc(rowTierAction(r) || "观察")}</span>` +
         `<span class="sv-mini">只观察，不参与半仓</span>`;
-    } else if (r.group === "A-other") {
-      advice = `<span>${esc(r.advice || "观察")}</span><span class="sv-mini">MTM>8 且金叉→升 B8</span>`;
+    } else if (r.group === "B-other") {
+      advice = `<span>${esc(r.advice || "观察")}</span><span class="sv-mini">MTM>8 且金叉→升 D8</span>`;
     } else {
       advice = `<span>${esc(r.advice || "—")}</span>`;
     }
@@ -1196,14 +1365,15 @@
       S.query ? "没有匹配搜索的股票" : "当前分组没有股票");
 
     const allRows = rep.rows || [];
-    const nWatch = allRows.filter((r) => r.group === "C" || r.group === "A-other").length;
-    const nBwatch = Array.isArray(rep.b_watch) && rep.b_watch.length
-      ? rep.b_watch.length : allRows.filter((r) => !!r.b_tier).length;
-    const nNearD = Math.min(8, allRows.filter((r) => r.group === "D").length);
+    const nWatch = allRows.filter((r) => r.group === "C" || r.group === "B-other").length;
+    const dWatchAll = repDWatch(rep);
+    const nBwatch = Array.isArray(dWatchAll) && dWatchAll.length
+      ? dWatchAll.length : allRows.filter((r) => !!rowTier(r)).length;
+    const nNearD = Math.min(8, allRows.filter((r) => r.group === "A").length);
     const nAll = allRows.length;
     if ($("tab-watch")) $("tab-watch").textContent = `观察 (${nWatch})`;
-    if ($("tab-bwatch")) $("tab-bwatch").textContent = `B观察带 (${nBwatch})`;
-    if ($("tab-nearD")) $("tab-nearD").textContent = `近端 D (${nNearD})`;
+    if ($("tab-bwatch")) $("tab-bwatch").textContent = `D观察带 (${nBwatch})`;
+    if ($("tab-nearD")) $("tab-nearD").textContent = `近端 A (${nNearD})`;
     if ($("tab-all")) $("tab-all").textContent = `全池 (${nAll})`;
 
     const allInGroup = S.list === "watch" ? nWatch
@@ -1212,9 +1382,9 @@
       rows.length ? "" : "");
 
     $("list-note").textContent = S.list === "watch"
-      ? "观察 = C 组 + A-其他（含 B7/B5/B3 观察带）；B7/B5/B3 只观察，MTM>8 且金叉才升入可执行 B8。"
+      ? "观察 = C 组 + B-其他（含 D7/D5/D3 观察带）；D7/D5/D3 只观察，MTM>8 且金叉才升入可执行 D8。"
       : (S.list === "bwatch"
-        ? (rep.b_tier_note || "B 分层观察带（B7 7–8%、B5 5–7%、B3 3–5%）：距离可执行 B8 仅一步之遥，只观察、不参与半仓。")
+        ? (rep.d_tier_note || rep.b_tier_note || "D 分层观察带（D7 7–8%、D5 5–7%、D3 3–5%）：距离可执行 D8 仅一步之遥，只观察、不参与半仓。")
         : (S.list === "nearD"
           ? (rep.d_note || "非生存者近端：不买，只跟踪最接近起点的股票。")
           : "完整 100% 池按报告原顺序展示；可用搜索快速定位代码或名称。"));
@@ -1236,10 +1406,11 @@
       full_cross_survival: "全程金叉口径", bear_x16: "Bear x=16 限制",
       quality_filter: "质量过滤", friction_alpha: "摩擦与 Alpha",
       s2_stats: "S2 统计", s3_stats: "S3 统计",
-      b8_stats: "B8 统计", t3_hold: "T3 持有",
-      mtm_extreme: "MTM 极值", tier_note: "B 分层",
-      d_v1_stats: "D 反转 V1", d_v2_stats: "D 反转 V2",
-      d_s3_rebound: "S3 反抽", feishu_brief: "飞书口径",
+      d8_stats: "D8 统计", b8_stats: "D8 统计", t3_hold: "T3 持有",
+      mtm_extreme: "MTM 极值", tier_note: "D 分层",
+      a_v1_stats: "A 反转 A_V1", a_v2_stats: "A 反转 A_V2",
+      d_v1_stats: "A 反转 A_V1", d_v2_stats: "A 反转 A_V2",
+      a_s3_rebound: "S3 反抽", d_s3_rebound: "S3 反抽", feishu_brief: "飞书口径",
       mode_b: "全样本基准", s6_high: "S6 离场",
       regime_table: "Regime 信号表", baseline_rule: "基准优先规则",
     };

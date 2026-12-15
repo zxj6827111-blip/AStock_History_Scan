@@ -146,7 +146,7 @@ def finalize_from_report(info: dict) -> dict:
 # ---------------- 盘中试探（INTRADAY 档，报告 S3 打法） ----------------
 
 def finalize_intraday(info: dict, now=None) -> dict:
-    """盘中档出现 B8 新买信号 → 1/3 试探（交易时段内立即执行）。
+    """盘中档出现 D8 新买信号 → 1/3 试探（交易时段内立即执行）。
 
     - 只在 09:30–11:30 / 13:00–15:00 执行（午休/收盘后的档只跳过）；
     - 只买不卖；已持仓/本月开过仓的票不重复试探（台账去重）；
@@ -405,7 +405,7 @@ def _build_basket(con, plan) -> tuple[dict, list]:
 def _policy_filter_plan(plan) -> tuple[dict, dict | None]:
     """过滤旧版/异常计划中的非法买意，保留合法退出与原持仓。
 
-    261213：D_V2 月规则 execution_mode=live 时可执行（Regime 闸门在信号生成端）；
+    261213：A_V2（内部键 d_v2）月规则 execution_mode=live 时可执行（Regime 闸门在信号生成端）；
     仍为 signal_only 的月份在此拦截。禁买段同时过滤 buys 和 holds.weight_target 补仓。
     返回 (可执行副本, 审计信息)。原数据库计划不被改写。
     """
@@ -420,7 +420,7 @@ def _policy_filter_plan(plan) -> tuple[dict, dict | None]:
     for b in intents.get("buys") or []:
         reasons = []
         if str(b.get("strategy") or "") == "d_v2" and not d_v2_live:
-            reasons.append("D_V2 全段位仅观察，不自动下单")
+            reasons.append("A_V2 全段位仅观察，不自动下单")
         if not allow_new:
             reasons.append(f"段 {seg_id or '—'} 全策略禁止新开仓/加仓")
         if reasons:

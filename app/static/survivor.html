@@ -232,10 +232,12 @@
               padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 750;
               border: 1px solid var(--border-sub); color: var(--text-sub); background: var(--bg-card-sub); }
   .sv-badge.g-B { color: #c7d2fe; border-color: rgba(99,102,241,.52); background: rgba(99,102,241,.16); }
-  .sv-badge.g-A-other, .sv-badge.g-A { color: #6ee7b7; border-color: rgba(52,211,153,.42); background: rgba(52,211,153,.11); }
+  .sv-badge.g-D { color: #c7d2fe; border-color: rgba(99,102,241,.52); background: rgba(99,102,241,.16); }
+  .sv-badge.g-A-other, .sv-badge.g-A, .sv-badge.g-B-other { color: #6ee7b7; border-color: rgba(52,211,153,.42); background: rgba(52,211,153,.11); }
   .sv-badge.g-C { color: #fcd34d; border-color: rgba(251,191,36,.48); background: rgba(251,191,36,.13); }
   html.light .sv-badge.g-B { color: var(--accent-indigo); border-color: rgba(79,70,229,.35); background: rgba(79,70,229,.08); }
-  html.light .sv-badge.g-A-other, html.light .sv-badge.g-A { color: #047857; border-color: #6ee7b7; background: #d1fae5; }
+  html.light .sv-badge.g-D { color: var(--accent-indigo); border-color: rgba(79,70,229,.35); background: rgba(79,70,229,.08); }
+  html.light .sv-badge.g-A-other, html.light .sv-badge.g-A, html.light .sv-badge.g-B-other { color: #047857; border-color: #6ee7b7; background: #d1fae5; }
   html.light .sv-badge.g-C { color: #92400e; border-color: #fcd34d; background: #fef3c7; }
   .sv-cross { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px;
               font-size: 11px; font-weight: 720; border: 1px solid var(--border-sub);
@@ -425,8 +427,8 @@
     <a href="#sec-decision">当前决策</a>
     <a href="#daily-card" id="nav-sec-daily" class="hidden">全天汇总</a>
     <a href="#sec-holdings">持仓风险 <span class="sv-sec-nav-cnt" id="nav-cnt-hold"></span></a>
-    <a href="#sec-b8">B8强确认 <span class="sv-sec-nav-cnt" id="nav-cnt-b8"></span></a>
-    <a href="#d-reversal-card">D反转 <span class="sv-sec-nav-cnt" id="nav-cnt-d"></span></a>
+    <a href="#sec-b8">D8强确认 <span class="sv-sec-nav-cnt" id="nav-cnt-b8"></span></a>
+    <a href="#d-reversal-card">A反转 <span class="sv-sec-nav-cnt" id="nav-cnt-d"></span></a>
     <a href="#sec-list">统一名单 <span class="sv-sec-nav-cnt" id="nav-cnt-list"></span></a>
     <a href="#sec-schedule">卖出时间表</a>
   </nav>
@@ -456,11 +458,11 @@
           <tr>
             <th>时点</th>
             <th>档位</th>
-            <th class="sv-num">A</th>
             <th class="sv-num">B</th>
-            <th class="sv-num">C</th>
-            <th class="sv-num">A-other</th>
             <th class="sv-num">D</th>
+            <th class="sv-num">C</th>
+            <th class="sv-num">B-other</th>
+            <th class="sv-num">A</th>
             <th>较上档</th>
           </tr>
         </thead>
@@ -484,7 +486,7 @@
     </div>
     <div id="daily-paths-empty" class="sv-empty hidden">全天分组无变化</div>
     <details class="sv-details" id="daily-b-fold">
-      <summary>收盘 B 组确认过程（观测档粒度）</summary>
+      <summary>收盘 D 组确认过程（观测档粒度）</summary>
       <div class="sv-details-body">
         <div class="sv-tablewrap no-vscroll">
           <table class="sv-table" id="daily-b-table">
@@ -492,8 +494,8 @@
               <tr>
                 <th>股票</th>
                 <th>昨日日终</th>
-                <th>首次观测到 B</th>
-                <th class="sv-num">在B档数</th>
+                <th>首次观测到 D</th>
+                <th class="sv-num">在D档数</th>
                 <th>状态</th>
               </tr>
             </thead>
@@ -532,14 +534,14 @@
       </div>
       <div class="sv-metrics">
         <div class="sv-metric">
-          <span class="k">B8 可执行</span>
+          <span class="k">D8 可执行</span>
           <span class="v" id="m-b">—<small>只</small></span>
           <span class="d" id="m-b-detail">已强确认，含买卖参考</span>
         </div>
         <div class="sv-metric">
           <span class="k">观察名单</span>
           <span class="v" id="m-watch">—<small>只</small></span>
-          <span class="d">C 组 + A-其他</span>
+          <span class="d">C 组 + B-其他</span>
         </div>
         <div class="sv-metric" id="m-stop-card">
           <span class="k">持仓触发止损</span>
@@ -614,7 +616,7 @@
 
   <section class="rv-card" id="sec-b8" aria-labelledby="b-title">
     <div class="sv-section-head">
-      <h2 id="b-title">B8 组 · 强确认（&gt;15% 不追）</h2>
+      <h2 id="b-title">D8 组 · 强确认（&gt;15% 不追）</h2>
       <span id="b-chip" class="sv-chip">—</span>
       <span class="sv-section-sub" id="modeb-note">可操作，含买卖参考</span>
     </div>
@@ -636,18 +638,18 @@
         <tbody id="b-body"></tbody>
       </table>
     </div>
-    <div id="b-empty" class="sv-empty hidden">当前没有可执行的 B8 股票</div>
+    <div id="b-empty" class="sv-empty hidden">当前没有可执行的 D8 股票</div>
     <p class="sv-note-wide" id="b-rule"></p>
   </section>
 
   <section class="rv-card" id="d-reversal-card" aria-labelledby="d-reversal-title">
     <div class="sv-section-head">
-      <h2 id="d-reversal-title">D 反转 V1 / V2</h2>
+      <h2 id="d-reversal-title">A 反转 A_V1 / A_V2</h2>
       <span id="d-reversal-chip" class="sv-chip">—</span>
       <span class="sv-section-sub">独立策略 · 只给信号，不占 ABCD 仓位</span>
     </div>
     <p class="sv-note-wide" id="d-reversal-note"></p>
-    <div class="sv-section-sub">V1：首次收盘跌破月初价 → 次日开盘买（半仓；ST 再半；+3% / −5%）</div>
+    <div class="sv-section-sub">A_V1：首次收盘跌破月初价 → 次日开盘买（半仓；ST 再半；+3% / −5%）</div>
     <div class="sv-tablewrap no-vscroll">
       <table class="sv-table" id="d-v1-table">
         <thead>
@@ -661,8 +663,8 @@
         <tbody id="d-v1-body"></tbody>
       </table>
     </div>
-    <div id="d-v1-empty" class="sv-empty hidden">今日无 V1 触发</div>
-    <div class="sv-section-sub">V2：MTM 上拐（今日 MTM &gt; 昨日 MTM，且仍 &lt;0）</div>
+    <div id="d-v1-empty" class="sv-empty hidden">今日无 A_V1 触发</div>
+    <div class="sv-section-sub">A_V2：MTM 上拐（今日 MTM &gt; 昨日 MTM，且仍 &lt;0）</div>
     <div class="sv-tablewrap no-vscroll">
       <table class="sv-table" id="d-v2-table">
         <thead>
@@ -674,7 +676,7 @@
         <tbody id="d-v2-body"></tbody>
       </table>
     </div>
-    <div id="d-v2-empty" class="sv-empty hidden">今日无 V2 信号</div>
+    <div id="d-v2-empty" class="sv-empty hidden">今日无 A_V2 信号</div>
   </section>
 
   <section class="rv-card" id="diff-section" aria-labelledby="diff-title">
@@ -695,8 +697,8 @@
     <div class="sv-list-toolbar">
       <div class="sv-tabs" role="tablist" aria-label="股票名单分组">
         <button class="sv-tab" type="button" role="tab" data-list="watch" id="tab-watch" aria-selected="true" aria-controls="list-panel">观察</button>
-        <button class="sv-tab" type="button" role="tab" data-list="bwatch" id="tab-bwatch" aria-selected="false" aria-controls="list-panel">B观察带</button>
-        <button class="sv-tab" type="button" role="tab" data-list="nearD" id="tab-nearD" aria-selected="false" aria-controls="list-panel">近端 D</button>
+        <button class="sv-tab" type="button" role="tab" data-list="bwatch" id="tab-bwatch" aria-selected="false" aria-controls="list-panel">D观察带</button>
+        <button class="sv-tab" type="button" role="tab" data-list="nearD" id="tab-nearD" aria-selected="false" aria-controls="list-panel">近端 A</button>
         <button class="sv-tab" type="button" role="tab" data-list="all" id="tab-all" aria-selected="false" aria-controls="list-panel">全池</button>
       </div>
       <label class="sv-search" for="stock-search">搜索
@@ -753,7 +755,7 @@
 </main>
 
 <script src="main_return.js?v=1"></script>
-<script src="/static/nav_shell.js?v=1.0.11"></script>
-<script src="survivor.js?v=2.7.0"></script>
+<script src="/static/nav_shell.js?v=1.0.12"></script>
+<script src="survivor.js?v=2.8.0"></script>
 </body>
 </html>

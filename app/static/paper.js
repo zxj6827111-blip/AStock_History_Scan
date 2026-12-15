@@ -102,9 +102,9 @@
     const st = window.BaziNavShell && window.BaziNavShell.getCrossStatus();
     const row = st && st.survivor && st.survivor.byCode ? st.survivor.byCode[code] : null;
     if (!row) return "报告↗";
-    if (row.group === "B") return row.no_chase ? "B8不追↗" : "B8↗";
-    if (row.b_tier) return `${row.b_tier}↗`;
-    return `${row.group === "A-other" ? "A" : row.group}↗`;
+    if (row.group === "D") return row.no_chase ? "D8不追↗" : "D8↗";
+    if (row.d_tier || row.b_tier) return `${row.d_tier || row.b_tier}↗`;
+    return `${row.group === "B-other" ? "B" : (row.group === "A-other" ? "B" : row.group)}↗`;
   }
 
   function stockCodeLink(code, name) {
@@ -301,7 +301,8 @@
     }
   }
 
-  const STRATEGY_LABEL = {b8: "B8", s1c: "S1/C", d_v1: "D_V1", d_v2: "D_V2", adopted: "基线"};
+  /* 内部策略键沿用旧名（账本/历史计划兼容），展示用 261213-v1 名称 */
+  const STRATEGY_LABEL = {b8: "D8", s1c: "S1_C", d_v1: "A_V1", d_v2: "A_V2", adopted: "基线"};
   const PLAN_STATUS_LABEL = {planned: "待执行", dry_run: "演练（未下单）", confirmed: "已执行",
     missed: "已错过（不追单）", superseded: "已被新计划替换", rejected: "已拒绝",
     conflict: "计划冲突", needs_review: "待复核", unknown: "状态未知", submitting: "提交中"};
@@ -378,7 +379,7 @@
     const groups = [[historical ? "当时买入明细（历史）" : "买入（真实订单）", p.buys || []],
       ["已有持仓退出（将卖出）", p.exits || []],
       [noNew ? "继续持有（不补仓）" : "持有 / 补仓", p.holds || []],
-      ["D_V2观察（不下单）", observations],
+      ["A_V2观察（不下单）", observations],
       ["本段禁买 / 禁补仓", blocked], ["普通排除", regular]];
     const details = groups.filter(([, rows]) => rows.length).map(([label, rows]) => `
       <div class="pp-plan-group"><h3>${label}（${rows.length}）</h3>
@@ -412,7 +413,7 @@
     const { details, observations, blocked, regular, noNew } = renderPlanGroupsHtml(p, historical);
     const freshnessText = planned
       ? `当前待执行计划：${p.execute_trade_date || "—"}`
-      : "当前无待执行计划；下一步自动买入/卖出为0。D_V2观察名单将在下一份PM计划生成后显示。";
+      : "当前无待执行计划；下一步自动买入/卖出为0。A_V2观察名单将在下一份PM计划生成后显示。";
     $("pp-plan-note").textContent =
       `${historical ? "历史计划" : "当前计划"} · ${kindText} · 执行日 ${p.execute_trade_date || "—"}（${p.segment_id || "—"}段 / ${p.regime || "—"}）`;
     const cap = p.total_weight_cap;
