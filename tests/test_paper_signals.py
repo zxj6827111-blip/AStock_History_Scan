@@ -17,10 +17,12 @@ from paper_trade import signals  # noqa: E402
 
 
 def make_report(rows, asof="2026-11-20", session="PM", seg_id="S4",
-                regime="Bear", month="2026-M10", proxy_regime=None, baseline=None):
+                regime="Bear", month="2026-M10", proxy_regime=None, baseline=None,
+                asof_time=None):
     rep = {
         "schema": "survivor_report_v1", "month_id": month, "pillar": "己亥",
-        "title": "t", "asof_date": asof, "asof_time": "15:00",
+        "title": "t", "asof_date": asof,
+        "asof_time": asof_time if asof_time is not None else "15:00",
         "session": session, "generated_at_bjt": "2026-11-20 15:05:00",
         "current_segment": ({"id": seg_id, "start": "2026-11-23",
                              "end": "2026-11-27", "action": "段动作"} if seg_id
@@ -55,6 +57,14 @@ def row(code, name=None, group="D", b_tier=None, action=None, no_chase=False,
     return d
 
 
+def row735(code="000003.SZ", first735_date="2026-11-20", state="春天",
+           close=10.0, mtd=3.0, mtm=4.0, **kw):
+    """261216-v2 735_First 候选行：MTD>0、0<MTM12≤8%（B-other 组，旧名 A-other）。"""
+    return row(code, group="A-other", close=close, mtd=mtd, mtm=mtm,
+               first735=True, first735_date=first735_date,
+               first735_state=state, **kw)
+
+
 def make_rules(**over):
     rules = {
         "schema": "paper_month_rules_v1", "month_id": "2026-M10",
@@ -70,6 +80,9 @@ def make_rules(**over):
                      "target_pct": 3.0, "stop_pct": -5.0},
             "d_v2": {"enabled": True, "execution_mode": "signal_only",
                      "buy_segments": [], "target_pct": 3.0, "stop_pct": -5.0},
+            "first735": {"enabled": True, "per_name_weight": 10.0,
+                         "buy_segments": ["S1", "S2", "S3"],
+                         "hold_days": 12, "stop_pct": -5.0},
         },
         "s5_max_total_weight": 50.0,
         "final_liquidate_date": "2026-12-07",
@@ -132,19 +145,47 @@ class TestBuys(unittest.TestCase):
         return signals.build_intents(rep, rules or make_rules(),
                                       held_list or [], month_positions or [])
 
-    def test_b8_buys_in_s3_non_down_regime(self):
-        # 261213：S3_B8 仅非下跌可做（Bear/下跌为负期望禁止）
+    def test_b8_s3_non_down_replaced_by_735(self):
+        # 261216-v2：非下跌市 S3_D8 已由 735_First 替代（D8 降级观察）
         rep = make_report([row("000001.SZ", group="B", b_tier="B8",
                               action="执行", mtd=5.0, mtm=9.0)], seg_id="S3",
                           proxy_regime="NonDown")
         out = self._intents(rep)
+        self.assertEqual(out["buys"], [])
+        self.assertTrue(any(x.get("blocked_reason") == "regime_gate"
+                            for x in out["excluded"]))
+
+    def test_first735_buys_in_non_down_with_x12(self):
+        # 261216-v2 非下跌主力：月内首次 735 触发（触发日=信号日）→ 次日开盘、x=12、−5%、不设止盈
+        r = row735(first735_date="2026-11-20")
+        rep = make_report([r], seg_id="S3", proxy_regime="NonDown")
+        out = self._intents(rep)
         self.assertEqual(len(out["buys"]), 1)
         b = out["buys"][0]
         self.assertEqual((b["code"], b["strategy"], b["weight"]),
-                         ("000001.SZ", "b8", 10.0))
+                         ("000003.SZ", "first735", 10.0))
         self.assertEqual(b["stop"], 9.5)   # 10 × 0.95（信号日口径，计划展示用）
         self.assertEqual(b["stop_pct"], -5.0)
         self.assertIsNone(b["target_pct"])
+        self.assertEqual(b["hold_days"], 12)
+
+    def test_first735_locked_to_non_down(self):
+        # 261216-v2：735_First 严格锁死非下跌；Bear/下跌严禁（S3_735 −4.04%）
+        r = row735(first735_date="2026-11-20")
+        for proxy in ("Bear", "Down_BelowMA120"):
+            with self.subTest(proxy=proxy):
+                out = self._intents(make_report([r], seg_id="S3", proxy_regime=proxy))
+                self.assertEqual(out["buys"], [])
+                self.assertTrue(any(x.get("blocked_reason") == "regime_gate"
+                                    for x in out["excluded"]))
+
+    def test_first735_stale_trigger_not_chased(self):
+        # 首次触发在昨日 → 已过次日开盘入场窗口，不追
+        r_old = row735(first735_date="2026-11-19")
+        out = self._intents(make_report([r_old], seg_id="S3", proxy_regime="NonDown"))
+        self.assertEqual(out["buys"], [])
+        self.assertTrue(any(x.get("blocked_reason") == "first735_stale"
+                            for x in out["excluded"]))
 
     def test_b8_blocked_in_bear_and_down_regime(self):
         # 261213 核心反转：S3_B8 在 Bear −4.14%、下跌 −3.21%，禁止执行
@@ -185,7 +226,7 @@ class TestBuys(unittest.TestCase):
     def test_cap_limits_new_buys(self):
         rows = [row(f"00000{i}.SZ", group="B", b_tier="B8", action="执行",
                    mtd=5.0, mtm=9.0) for i in range(1, 7)]   # 6 只 × 10% > 50%
-        rep = make_report(rows, seg_id="S3", proxy_regime="NonDown")
+        rep = make_report(rows, seg_id="S2", proxy_regime="Down_BelowMA120")
         out = self._intents(rep)
         self.assertEqual(len(out["buys"]), 5)   # cap 50%
         self.assertEqual(len(out["excluded"]), 1)
@@ -278,7 +319,7 @@ class TestBuys(unittest.TestCase):
     def test_already_held_not_rebought(self):
         r = row("000008.SZ", group="B", b_tier="B8", action="执行",
                 mtd=5.0, mtm=9.0)
-        out = self._intents(make_report([r], seg_id="S3", proxy_regime="NonDown"),
+        out = self._intents(make_report([r], seg_id="S2", proxy_regime="Down_BelowMA120"),
                            held_list=[held("000008.SZ", strategy="d_v1")])
         self.assertEqual(out["buys"], [])
         self.assertTrue(any("已持仓" in x["reason"] for x in out["excluded"]))
@@ -333,7 +374,7 @@ class TestExits(unittest.TestCase):
     def test_manual_position_blocks_auto_rebuy(self):
         r = row("000001.SZ", group="B", b_tier="B8", action="执行",
                 mtd=5.0, mtm=9.0)
-        out = self._intents(make_report([r], seg_id="S3", proxy_regime="NonDown"),
+        out = self._intents(make_report([r], seg_id="S2", proxy_regime="Down_BelowMA120"),
                             [held("000001.SZ", strategy="manual", stop=9.0)])
         self.assertEqual(out["buys"], [])
         self.assertTrue(any("已持仓" in x["reason"] for x in out["excluded"]))
@@ -398,59 +439,86 @@ class TestExits(unittest.TestCase):
 
 
 class TestIntradayProbe(unittest.TestCase):
-    """盘中试探（INTRADAY 档）+ 收盘补满/撤回（报告 S3 打法）。"""
+    """261216-v2 盘中规范：09:30–14:00 雷达期不下单；14:30 尾盘确认期可执行（合成日线）。"""
 
     def _intra(self, rep, held_list=None, month_positions=None, rules=None):
         return signals.build_intraday_intents(rep, rules or make_rules(),
                                               held_list or [],
                                               month_positions or [])
 
-    def _b8row(self, code="000001.SZ", close=10.0):
-        return row(code, group="B", b_tier="B8", action="执行",
-                   mtd=5.0, mtm=9.0, close=close)
+    def _735row(self, code="000003.SZ", close=10.0, first735_date="2026-11-24"):
+        return row735(code, first735_date=first735_date, close=close)
 
-    def test_probe_buys_one_third(self):
-        rep = make_report([self._b8row()], session="INTRADAY", seg_id="S3",
+    def test_radar_period_no_order(self):
+        # 10:30（雷达期）→ 不下单，仅标记观察
+        rep = make_report([self._735row(first735_date="2026-11-24")],
+                          asof="2026-11-24", asof_time="10:30",
+                          session="INTRADAY", seg_id="S3",
+                          proxy_regime="NonDown")
+        out = self._intra(rep)
+        self.assertEqual(out["buys"], [])
+        self.assertTrue(any("雷达期" in w for w in out["warnings"]))
+        # 14:00 仍在雷达期
+        rep14 = make_report([self._735row(first735_date="2026-11-24")],
+                            asof="2026-11-24", asof_time="14:00",
+                            session="INTRADAY", seg_id="S3",
+                            proxy_regime="NonDown")
+        self.assertEqual(self._intra(rep14)["buys"], [])
+
+    def test_tail_confirm_1430_buys_735(self):
+        # 14:30 尾盘确认期：合成日线满足 735_First → 尾盘建仓（满额，不是 1/3 试探）
+        rep = make_report([self._735row()], asof="2026-11-24",
+                          asof_time="14:30", session="INTRADAY", seg_id="S3",
                           proxy_regime="NonDown")
         out = self._intra(rep)
         self.assertEqual(len(out["buys"]), 1)
         b = out["buys"][0]
-        self.assertEqual((b["code"], b["strategy"], b["probe"]), ("000001.SZ", "b8", True))
-        self.assertEqual(b["weight"], 3.33)   # 10 × 1/3
+        self.assertEqual((b["code"], b["strategy"]), ("000003.SZ", "first735"))
+        self.assertEqual(b["weight"], 10.0)
+        self.assertFalse(b.get("probe"))
+        self.assertTrue(b.get("tail_confirm"))
         self.assertEqual(b["stop"], 9.5)      # close × 0.95
+        self.assertEqual(b["hold_days"], 12)
+        self.assertIsNone(b["target_pct"])    # 735_First 不设 +3% 止盈
 
-    def test_probe_blocked_in_bear_regime(self):
-        # 261213：Bear/下跌禁止 S3_B8，盘中试探同样拦截
-        rep = make_report([self._b8row()], session="INTRADAY", seg_id="S3",
+    def test_tail_confirm_blocked_in_bear_regime(self):
+        # 261216-v2：735_First 严禁 Bear/下跌，14:30 尾盘同样拦截
+        rep = make_report([self._735row()], asof="2026-11-24",
+                          asof_time="14:30", session="INTRADAY", seg_id="S3",
                           proxy_regime="Bear")
         out = self._intra(rep)
         self.assertEqual(out["buys"], [])
-        self.assertTrue(any("Regime" in w for w in out["warnings"]))
+        self.assertTrue(any(x.get("blocked_reason") == "regime_gate"
+                            for x in out["excluded"]))
 
-    def test_probe_dedup_held_and_opened(self):
-        rep = make_report([self._b8row()], session="INTRADAY", seg_id="S3",
+    def test_tail_confirm_dedup_held_and_opened(self):
+        rep = make_report([self._735row()], asof="2026-11-24",
+                          asof_time="14:30", session="INTRADAY", seg_id="S3",
                           proxy_regime="NonDown")
-        out = self._intra(rep, held_list=[held("000001.SZ", weight=3.33,
-                                               is_probe=1, entry_date="2026-11-20")])
+        out = self._intra(rep, held_list=[held("000003.SZ", weight=10.0,
+                                               entry_date="2026-11-24")])
         self.assertEqual(out["buys"], [])
         self.assertTrue(any("已持仓" in x["reason"] for x in out["excluded"]))
-        out2 = self._intra(rep, month_positions=[{"strategy": "b8",
-                                                  "code": "000001.SZ"}])
+        out2 = self._intra(rep, month_positions=[{"strategy": "first735",
+                                                  "code": "000003.SZ"}])
         self.assertEqual(out2["buys"], [])
         self.assertTrue(any("本月已开过仓" in x["reason"] for x in out2["excluded"]))
 
-    def test_probe_blocked_in_no_new_buy_segments(self):
+    def test_tail_confirm_blocked_in_no_new_buy_segments(self):
         for seg in ("S4", "S5", "S6"):
             with self.subTest(segment=seg):
-                rep = make_report([self._b8row()], session="INTRADAY", seg_id=seg)
+                rep = make_report([self._735row()], asof="2026-11-24",
+                                  asof_time="14:30", session="INTRADAY", seg_id=seg,
+                                  proxy_regime="NonDown")
                 out = self._intra(rep)
                 self.assertEqual(out["buys"], [])
                 self.assertTrue(any("禁止" in w for w in out["warnings"]))
 
     def test_eod_top_up_confirmed_probe(self):
-        # 今日试探仓（3.33%）+ 收盘仍 B8 → 目标补满 10%
-        rep = make_report([self._b8row()], asof="2026-11-24", seg_id="S3",
-                          proxy_regime="NonDown")
+        # 旧式盘中试探仓（3.33%，is_probe=1）兼容：收盘仍可执行 → 目标补满 10%
+        rep = make_report([row("000001.SZ", group="B", b_tier="B8", action="执行",
+                              mtd=5.0, mtm=9.0)], asof="2026-11-24", seg_id="S2",
+                          proxy_regime="Down_BelowMA120")
         rules = make_rules()
         rules["strategies"]["b8"]["probe_ratio"] = 0.3333
         out = signals.build_intents(
@@ -482,15 +550,15 @@ class TestIntradayProbe(unittest.TestCase):
 class TestBuildPlan(unittest.TestCase):
     def test_plan_id_and_target_weights(self):
         rep = make_report([row("000001.SZ", group="B", b_tier="B8",
-                              action="执行", mtd=5.0, mtm=9.0)], seg_id="S3",
-                          proxy_regime="NonDown")
+                              action="执行", mtd=5.0, mtm=9.0)], seg_id="S2",
+                          proxy_regime="Down_BelowMA120")
         plan = signals.build_plan(rep, make_rules(), [], [],
                                   "2026-11-23", "ZH123", "r.json")
         self.assertEqual(plan["plan_id"],
                          f"ZH123|2026-11-23|{signals.semantic_hash(rep)[:16]}")
         self.assertEqual(plan["target_weights"], {"000001.SZ": 10.0})
         self.assertEqual(plan["status"], "planned")
-        self.assertEqual(plan["segment_id"], "S3")
+        self.assertEqual(plan["segment_id"], "S2")
 
 
 class TestMethodology261213Signals(unittest.TestCase):
@@ -498,7 +566,7 @@ class TestMethodology261213Signals(unittest.TestCase):
 
     def _rules_261213(self):
         r = make_rules()
-        r["methodology_version"] = "261213"
+        r["methodology_version"] = "261216-v2"
         r["strategies"]["b8"].update({
             "hold_days_by_segment": {"S2": 5, "S3": 3},
             "max_cross_day_pct": 7.0,
@@ -509,27 +577,33 @@ class TestMethodology261213Signals(unittest.TestCase):
             "max_cross_day_pct": 7.0,
             "avoid_ma120_fresh_break": True,
         })
+        r["strategies"]["first735"].update({"hold_days": 12})
         return r
 
-    def test_cross_day_chase_blocks_b8_s1c_and_probe(self):
+    def test_cross_day_chase_blocks_b8_s1c_and_tail_confirm(self):
         rules = self._rules_261213()
         b8_bad = row("000001.SZ", group="B", b_tier="B8", action="执行",
                      mtd=5.0, mtm=9.0, cross_day_chase=True, golden_cross_day_pct=8.2)
         b8_ok = row("000002.SZ", group="B", b_tier="B8", action="执行",
                     mtd=4.0, mtm=9.0, cross_day_chase=False, golden_cross_day_pct=2.0)
-        rep = make_report([b8_bad, b8_ok], seg_id="S3", proxy_regime="NonDown")
+        # 261216-v2：S2 段 D 组 = S2_D 仅下跌市做（x=5）
+        rep = make_report([b8_bad, b8_ok], seg_id="S2", proxy_regime="Down_BelowMA120")
         out = signals.build_intents(rep, rules, [], [])
         self.assertEqual([b["code"] for b in out["buys"]], ["000002.SZ"])
-        self.assertEqual(out["buys"][0]["hold_days"], 3)
-        self.assertEqual(out["buys"][0]["entry_segment"], "S3")
+        self.assertEqual(out["buys"][0]["hold_days"], 5)
+        self.assertEqual(out["buys"][0]["entry_segment"], "S2")
         self.assertTrue(any(x.get("blocked_reason") == "cross_day_chase"
                             and x["code"] == "000001.SZ" for x in out["excluded"]))
 
-        intra_rep = make_report([b8_bad, b8_ok], session="INTRADAY", seg_id="S2",
-                                proxy_regime="Down_BelowMA120")
+        # 14:30 尾盘确认期（合成日线）：735_First 当日首次触发可执行，x=12
+        f735 = row735("000003.SZ", first735_date="2026-11-24")
+        intra_rep = make_report([f735], asof="2026-11-24", asof_time="14:30",
+                                session="INTRADAY", seg_id="S2",
+                                proxy_regime="NonDown")
         intra = signals.build_intraday_intents(intra_rep, rules, [], [])
-        self.assertEqual([b["code"] for b in intra["buys"]], ["000002.SZ"])
-        self.assertEqual(intra["buys"][0]["hold_days"], 5)
+        self.assertEqual([b["code"] for b in intra["buys"]], ["000003.SZ"])
+        self.assertEqual(intra["buys"][0]["hold_days"], 12)
+        self.assertEqual(intra["buys"][0]["strategy"], "first735")
 
         c_bad = row("000003.SZ", group="C", mtd=3.0, mtm=-1.0,
                     cross_day_chase=True, golden_cross_day_pct=7.5)
@@ -541,12 +615,13 @@ class TestMethodology261213Signals(unittest.TestCase):
 
     def test_underwater_cross_prioritized_under_cap(self):
         rules = self._rules_261213()
-        rules["regime_total_cap"]["Bear"] = 10.0  # 只容得下一只
+        rules["regime_total_cap"]["Bear"] = 10.0  # 只容得下一只（index_filter.regime=Bear → 用 Bear 桶）
         above = row("000001.SZ", group="B", b_tier="B8", action="执行",
                     mtd=12.0, mtm=10.0, underwater_cross=False)
         under = row("000002.SZ", group="B", b_tier="B8", action="执行",
                     mtd=6.0, mtm=9.0, underwater_cross=True, dif=-0.05, dea=-0.08)
-        rep = make_report([above, under], seg_id="S3", proxy_regime="NonDown")
+        # 261216-v2：S2 段 S2_D 仅下跌市做
+        rep = make_report([above, under], seg_id="S2", proxy_regime="Down_BelowMA120")
         out = signals.build_intents(rep, rules, [], [])
         self.assertEqual([b["code"] for b in out["buys"]], ["000002.SZ"])
 

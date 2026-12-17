@@ -1,13 +1,16 @@
-"""261213-v1 分组命名：旧版归档（261213 及以前）读取时的等价换算。
+"""261216-v2 口径：旧版归档（261213 及以前）读取时的等价换算。
 
-方法论 261213-v1 仅调整命名、不改数值：
-  旧 D 非生存者 → 新 A 非生存者；旧 A 生存者 → 新 B 生存者；C 不变；
-  旧 B 强确认 → 新 D 强确认；旧 A-other → 新 B-other；
+命名换算（261213-v1 起生效，261216-v2 沿用同一套 ABCD 命名）：
+  旧 D 非生存者 → A 非生存者；旧 A 生存者 → B 生存者；C 不变；
+  旧 B 强确认 → D 强确认；旧 A-other → B-other；
   B8/B7/B5/B3 → D8/D7/D5/D3；
   S2_B→S2_D、S3_B8→S3_D8、D_V1→A_V1、D_V2→A_V2、S3_D_rebound→S3_A_rebound。
 
+261216-v2 相对 261213-v1 只改规则不改命名（非下跌市主力信号 S3_D8→735_First），
+旧版报告/配置在 v1 命名之上仅补版本号与字段默认值，不做二次改名。
+
 本模块只用于**读取历史归档/旧配置**时把旧命名换算成新命名，不改磁盘上的旧证据。
-新生成的报告与配置直接使用新命名（methodology_version=261213-v1），不做二次换算。
+新生成的报告与配置直接使用新命名（methodology_version=261216-v2），不做二次换算。
 
 注意：本文件在 `survivor_report_v1/scripts/sr_naming.py` 与
 `bazi_month_relation_tengod_dev_v1/app/survivor_naming.py` 各有一份，内容保持一致
@@ -18,7 +21,8 @@ from __future__ import annotations
 import copy
 import re
 
-METHODOLOGY = "261213-v1"
+METHODOLOGY = "261216-v2"
+V1_NAMING = "261213-v1"   # 命名已是新 ABCD，仅规则是 v1（读取时只升版本号）
 
 GROUP_MAP = {"A": "B", "B": "D", "C": "C", "D": "A", "A-other": "B-other"}
 TIER_MAP = {"B8": "D8", "B7": "D7", "B5": "D5", "B3": "D3"}
@@ -265,11 +269,18 @@ def _map_research_constants(rc):
 
 
 def normalize_report(rep):
-    """旧命名报告（261213/261203/更早）→ 新命名副本；新命名报告原样返回。"""
+    """旧命名报告（261213/261203/更早）→ 新命名副本；新命名报告原样返回。
+
+    261213-v1 报告已是新 ABCD 命名，只升版本号到 261216-v2，绝不再次改名。
+    """
     if not isinstance(rep, dict):
         return rep
     if rep.get("methodology_version") == METHODOLOGY:
         return rep
+    if rep.get("methodology_version") == V1_NAMING:
+        out = copy.deepcopy(rep)
+        out["methodology_version"] = METHODOLOGY
+        return out
     out = copy.deepcopy(rep)
     if isinstance(out.get("rows"), list):
         out["rows"] = [_map_row(r) for r in out["rows"]]
@@ -327,6 +338,10 @@ def normalize_config(cfg):
         return cfg
     if cfg.get("methodology_version") == METHODOLOGY:
         return cfg
+    if cfg.get("methodology_version") == V1_NAMING:
+        out = copy.deepcopy(cfg)
+        out["methodology_version"] = METHODOLOGY
+        return out
     out = copy.deepcopy(cfg)
     thr = out.get("thresholds")
     if isinstance(thr, dict):

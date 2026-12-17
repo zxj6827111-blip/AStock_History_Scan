@@ -26,11 +26,13 @@ DATES = ["2026-11-12", "2026-11-13", "2026-11-19", "2026-11-20",
          "2026-11-23", "2026-11-24", "2026-12-07"]
 
 
-def make_report(rows, asof="2026-11-20", seg_id="S3", session="PM",
-                proxy_regime="NonDown"):
+def make_report(rows, asof="2026-11-20", seg_id="S2", session="PM",
+                proxy_regime="Down_BelowMA120", asof_time=None):
+    """默认路由（261216-v2）：S2 段 + 下跌 Regime → S2_D 买入（D8 仅下跌市做）。"""
     rep = {
         "schema": "survivor_report_v1", "month_id": "2026-M10",
         "asof_date": asof, "session": session,
+        "asof_time": asof_time if asof_time is not None else "15:00",
         "generated_at_bjt": asof + " 15:05:00",
         "current_segment": {"id": seg_id, "start": "2026-11-18",
                             "end": "2026-11-20", "action": "a"},
@@ -51,6 +53,17 @@ def row_b8(code, close=10.0, mtd=5.0):
             "dif": 0.2, "dea": 0.1, "d_v1_state": "none", "d_v2_signal": False,
             "stop_loss": round(close * 0.95, 2), "target_3": None,
             "target_5": None}
+
+
+def row_f735(code="000009.SZ", close=10.0, first735_date="2026-11-24"):
+    """261216-v2 735_First 候选（非下跌市主力）：MTD>0、0<MTM12≤8%、春天。"""
+    return {"code": code, "name": f"股{code[:6]}", "group": "A-other",
+            "no_chase": False, "close": close, "month_open": close / 1.05,
+            "break_level": close / 1.05, "mtd_pct": 4.0, "mtm_pct": 3.0,
+            "dif": 0.2, "dea": 0.1, "d_v1_state": "none", "d_v2_signal": False,
+            "stop_loss": round(close * 0.95, 2), "target_3": None,
+            "target_5": None, "first735": True, "first735_date": first735_date,
+            "first735_state": "春天", "735_state": "春天"}
 
 
 class EngineTestBase(unittest.TestCase):
@@ -361,33 +374,54 @@ class TestExecuteLive(EngineTestBase):
 
 
 class TestIntradayProbe(EngineTestBase):
-    """盘中试探：INTRADAY 档在交易时段 → 1/3 试探；收盘 PM 补满。"""
+    """261216-v2 盘中规范：14:30 尾盘确认期（合成日线）可尾盘建仓；雷达期不下单。"""
 
     def _write_intraday(self, rep) -> Path:
-        p = self.reports / f"survivor_{rep['asof_date']}_1030_INTRADAY.json"
+        hhmm = str(rep.get("asof_time") or "14:30").replace(":", "")
+        p = self.reports / f"survivor_{rep['asof_date']}_{hhmm}_INTRADAY.json"
         p.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
         return p
 
-    def test_dry_run_probe(self):
-        rep = make_report([row_b8("000001.SZ")], asof="2026-11-24",
-                          seg_id="S3", session="INTRADAY")
+    def test_dry_run_tail_confirm(self):
+        rep = make_report([row_f735("000009.SZ", first735_date="2026-11-24")],
+                          asof="2026-11-24", seg_id="S2", session="INTRADAY",
+                          proxy_regime="NonDown", asof_time="14:30")
         p = self._write_intraday(rep)
         res = engine.finalize_intraday({"json": str(p)},
-                                       now=datetime(2026, 11, 24, 10, 6, tzinfo=BJT))
+                                       now=datetime(2026, 11, 24, 14, 32, tzinfo=BJT))
         self.assertEqual(res["status"], "dry_run")
         self.assertEqual(self.fake.calls["adjust"], [])   # 绝不发请求
         con = self.db()
         try:
             plan = store.get_plan(con, res["plan_id"])
             self.assertEqual(plan["kind"], "intraday_probe")
-            self.assertEqual(plan["intents"]["buys"][0]["weight"], 3.33)
+            b = plan["intents"]["buys"][0]
+            self.assertEqual((b["strategy"], b["weight"]), ("first735", 10.0))
+            self.assertFalse(b.get("probe"))
+            self.assertTrue(b.get("tail_confirm"))
             self.assertEqual(store.active_position_meta(con), [])  # dry-run 不动台账
         finally:
             con.close()
 
+    def test_radar_period_no_probe(self):
+        # 10:06 雷达期：合成日线仅标记观察/异动，不下单（261216-v2 §7.3）
+        rep = make_report([row_f735("000009.SZ", first735_date="2026-11-24")],
+                          asof="2026-11-24", seg_id="S2", session="INTRADAY",
+                          proxy_regime="NonDown", asof_time="10:30")
+        p = self._write_intraday(rep)
+        res = engine.finalize_intraday({"json": str(p)},
+                                       now=datetime(2026, 11, 24, 10, 6, tzinfo=BJT))
+        self.assertEqual(res["status"], "no_probe")
+        con = self.db()
+        try:
+            self.assertEqual(store.plans_recent(con), [])
+        finally:
+            con.close()
+
     def test_outside_market_hours(self):
-        rep = make_report([row_b8("000001.SZ")], asof="2026-11-24",
-                          seg_id="S3", session="INTRADAY")
+        rep = make_report([row_f735("000009.SZ", first735_date="2026-11-24")],
+                          asof="2026-11-24", seg_id="S2", session="INTRADAY",
+                          proxy_regime="NonDown", asof_time="14:30")
         p = self._write_intraday(rep)
         res = engine.finalize_intraday({"json": str(p)},
                                        now=datetime(2026, 11, 24, 12, 10, tzinfo=BJT))
@@ -399,52 +433,49 @@ class TestIntradayProbe(EngineTestBase):
             con.close()
 
     def test_stale_date_skipped(self):
-        rep = make_report([row_b8("000001.SZ")], asof="2026-11-23",
-                          seg_id="S3", session="INTRADAY")
+        rep = make_report([row_f735("000009.SZ", first735_date="2026-11-23")],
+                          asof="2026-11-23", seg_id="S2", session="INTRADAY",
+                          proxy_regime="NonDown", asof_time="14:30")
         p = self._write_intraday(rep)
         res = engine.finalize_intraday({"json": str(p)},
-                                       now=datetime(2026, 11, 24, 10, 6, tzinfo=BJT))
+                                       now=datetime(2026, 11, 24, 14, 32, tzinfo=BJT))
         self.assertEqual(res["status"], "skip_stale")
 
-    def test_live_probe_then_eod_top_up(self):
+    def test_live_tail_confirm_then_pm_no_duplicate(self):
         os.environ["BAZI_PAPER_MODE"] = "live"
         os.environ["BAZI_PAPER_TRADE_ENABLE"] = "1"
         # 基线：组合里已有 600000.SH 5%
         self.fake.basket = {"600000.SH": 5.0}
         self.assertEqual(engine.adopt_baseline()["status"], "ok")
-        # 盘中 10:06 出 B8 试探
-        rep = make_report([row_b8("000001.SZ")], asof="2026-11-24",
-                          seg_id="S3", session="INTRADAY")
+        # 14:30 尾盘确认：合成日线确认 735_First → 尾盘满额建仓（不再 1/3 试探）
+        rep = make_report([row_f735("000009.SZ", first735_date="2026-11-24")],
+                          asof="2026-11-24", seg_id="S2", session="INTRADAY",
+                          proxy_regime="NonDown", asof_time="14:30")
         p = self._write_intraday(rep)
         res = engine.finalize_intraday({"json": str(p)},
-                                       now=datetime(2026, 11, 24, 10, 6, tzinfo=BJT))
+                                       now=datetime(2026, 11, 24, 14, 32, tzinfo=BJT))
         self.assertEqual(res["status"], "confirmed")
         sent = self.fake.calls["adjust"][0]
         self.assertEqual(sent["600000.SH"], 5.0)    # 已有持仓权重保留
-        self.assertEqual(sent["000001.SZ"], 3.33)   # 1/3 试探
+        self.assertEqual(sent["000009.SZ"], 10.0)   # 735_First 满额 10%
         con = self.db()
         try:
             metas = {m["code"]: m for m in store.active_position_meta(con)}
-            self.assertEqual(int(metas["000001.SZ"]["is_probe"]), 1)
+            self.assertEqual(int(metas["000009.SZ"]["is_probe"]), 0)
+            self.assertEqual(metas["000009.SZ"]["hold_days"], 12)
         finally:
             con.close()
-        # 当晚 PM 报告仍确认 B8 → 次日计划补满 10%
-        pm = make_report([row_b8("000001.SZ")], asof="2026-11-24", seg_id="S3")
+        # 当晚 PM 报告仍含首次触发，但已持仓 → 不重复开仓、不再生成买单
+        pm = make_report([row_f735("000009.SZ", first735_date="2026-11-24")],
+                         asof="2026-11-24", seg_id="S2", proxy_regime="NonDown")
         res2 = engine.finalize_from_report({"json": str(self.write_report(pm))})
         self.assertEqual(res2["status"], "created")
         con = self.db()
         try:
             plan = store.due_plan(con, "2026-12-07")   # 测试日历的下一个交易日
-            self.assertEqual(plan["target_weights"]["000001.SZ"], 10.0)
-        finally:
-            con.close()
-        # 执行补仓 → 正式持仓（is_probe 清零）
-        res3 = engine.execute_due(now=datetime(2026, 12, 7, 9, 40, tzinfo=BJT))
-        self.assertEqual(res3["status"], "confirmed")
-        con = self.db()
-        try:
-            metas = {m["code"]: m for m in store.active_position_meta(con)}
-            self.assertEqual(int(metas["000001.SZ"]["is_probe"]), 0)
+            self.assertEqual(plan["intents"].get("buys") or [], [])   # 不再生成新买单
+            self.assertTrue(any(x.get("code") == "000009.SZ" and "已持仓" in x.get("reason", "")
+                                for x in plan["intents"].get("excluded", [])))
         finally:
             con.close()
 

@@ -130,8 +130,8 @@
     return `<span class="sv-badge g-${esc(g || "")}">${esc(label)}</span>`;
   }
 
-  /* 261213-v1 字段兼容：新报告用 d_tier、a_v1_state / a_v1_* 字段、a_v2_signal、
-     d_watch、d_rule、d_review、d_failures；旧归档（261213 及以前，API 已归一化）
+  /* 261216-v2 沿用 261213-v1 字段（d_tier、a_v1_state / a_v1_* 字段、a_v2_signal、
+     d_watch、d_rule、d_review、d_failures），新增 735_state/first735 等 735 字段；旧归档（261213 及以前，API 已归一化）
      也保留同一新名，这里仍做兜底读取。 */
   function rowTier(r) { return r.d_tier || r.b_tier || ""; }
   function rowTierAction(r) { return r.d_tier_action || r.b_tier_action || ""; }
@@ -147,7 +147,7 @@
     return seg.d_rule || seg.b_rule || "";
   }
 
-  /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 与 261213 全程金叉/水下/金叉日>7% 标记。 */
+  /* 金叉/死叉只读报告的 cross 字段；DIF/DEA 与全程金叉/水下/金叉日>7%/735 标记。 */
   function crossCell(r) {
     const cross = r.cross || "—";
     const cls = cross === "金叉" ? " up" : (cross === "死叉" ? " down" : "");
@@ -157,6 +157,8 @@
     }
     if (r.underwater_cross) tags.push("水下优先");
     if (r.cross_day_chase) tags.push("金叉日>7%回避");
+    if (r["735_state"]) tags.push("735" + r["735_state"]);
+    if (r.first735) tags.push("735_First " + (r.first735_date || ""));
     if (cross === "金叉" && r.month_full_cross === false) tags.push("月内曾死叉");
     const tagHtml = tags.length ? ` <span class="sv-mini" style="display:inline">${esc(tags.join(" · "))}</span>` : "";
     return `<td data-label="信号"><span class="sv-cross${cls}">${esc(cross)}</span>${tagHtml}` +
@@ -215,7 +217,7 @@
     return body;
   }
 
-  /* 261213-v1 旧归档兜底归一化（API 未重启/旧缓存时也能按新命名渲染；幂等） */
+  /* 旧归档兜底归一化（261213 及以前 → 261216-v2 命名；API 未重启/旧缓存时也能按新命名渲染；幂等） */
   const _LEGACY_GROUP = { A: "B", B: "D", C: "C", D: "A", "A-other": "B-other" };
   const _LEGACY_TIER = { B8: "D8", B7: "D7", B5: "D5", B3: "D3" };
   function _normTxt(t) {
@@ -247,7 +249,7 @@
     return out;
   }
   function normalizeReport(rep) {
-    if (!rep || typeof rep !== "object" || rep.methodology_version === "261213-v1") return rep;
+    if (!rep || typeof rep !== "object" || rep.methodology_version === "261216-v2" || rep.methodology_version === "261213-v1") return rep;
     const out = Object.assign({}, rep);
     const mg = (g) => (_LEGACY_GROUP[g] || g);
     const mt = (t) => (_LEGACY_TIER[t] || t);
@@ -348,7 +350,7 @@
       }
       out.daily_summary = ds;
     }
-    out.methodology_version = "261213-v1";
+    out.methodology_version = "261216-v2";
     return out;
   }
 
@@ -978,7 +980,7 @@
     const proxy = idx.proxy || null;
     const text = idx.text || "—";
     const regime = idx.regime || "—";
-    /* 261213：三档 Regime 优先（regime_class），旧字段仅作回落 */
+    /* 261216-v2：三档 Regime 优先（regime_class），旧字段仅作回落 */
     const cls = idx.regime_class
       || (proxy && proxy.proxy_regime === "Bear" ? "Bear"
         : (proxy && /^Down/.test(proxy.proxy_regime || "") ? "下跌"
@@ -1405,7 +1407,7 @@
       methodology: "方法论定位", hold_x: "分段持有期 x",
       full_cross_survival: "全程金叉口径", bear_x16: "Bear x=16 限制",
       quality_filter: "质量过滤", friction_alpha: "摩擦与 Alpha",
-      s2_stats: "S2 统计", s3_stats: "S3 统计",
+      s2_stats: "S2 统计", s3_stats: "S3 统计", "735_first": "735_First（非下跌主力）",
       d8_stats: "D8 统计", b8_stats: "D8 统计", t3_hold: "T3 持有",
       mtm_extreme: "MTM 极值", tier_note: "D 分层",
       a_v1_stats: "A 反转 A_V1", a_v2_stats: "A 反转 A_V2",

@@ -398,57 +398,61 @@ class TestEngineLocal(LocalTestBase):
         super().tearDown()
 
     def _report(self, session="INTRADAY", asof="2026-11-24"):
+        """261216-v2：INTRADAY 为 14:30 尾盘确认（合成日线）档；735_First 当日首次触发。"""
         return {
             "schema": "survivor_report_v1", "month_id": "2026-M10",
             "asof_date": asof, "session": session,
-            "generated_at_bjt": asof + " 10:05:00",
-            "current_segment": {"id": "S3", "start": "2026-11-18",
-                                "end": "2026-11-20", "action": "a"},
+            "asof_time": "14:30" if session == "INTRADAY" else "15:00",
+            "generated_at_bjt": asof + " 14:35:00",
+            "current_segment": {"id": "S2", "start": "2026-11-13",
+                                "end": "2026-11-17", "action": "a"},
             "index_filter": {"regime": "Bear", "text": "x",
                              "proxy": {"proxy_regime": "NonDown",
                                        "ma120_fresh_break": False}},
-            "rows": [{"code": "000001.SZ", "name": "平安银行", "group": "B",
-                      "b_tier": "B8", "b_tier_action": "执行", "no_chase": False,
-                      "close": 10.5, "month_open": 9.9, "break_level": 9.9,
-                      "mtd_pct": 6.0, "mtm_pct": 9.0, "dif": 0.2, "dea": 0.1,
-                      "d_v1_state": "none", "d_v2_signal": False}],
+            "rows": [{"code": "000001.SZ", "name": "平安银行", "group": "A-other",
+                      "no_chase": False, "close": 10.5, "month_open": 9.9,
+                      "break_level": 9.9, "mtd_pct": 6.0, "mtm_pct": 4.0,
+                      "dif": 0.2, "dea": 0.1, "d_v1_state": "none",
+                      "d_v2_signal": False, "first735": True,
+                      "first735_date": asof, "first735_state": "春天",
+                      "735_state": "春天"}],
         }
 
     def _write(self, rep) -> str:
-        name = (f"survivor_{rep['asof_date']}_"
-                f"{'1030' if rep['session']=='INTRADAY' else '1500'}_{rep['session']}.json")
+        hhmm = str(rep.get("asof_time") or "").replace(":", "") or "1500"
+        name = f"survivor_{rep['asof_date']}_{hhmm}_{rep['session']}.json"
         p = self._rep_dir / name
         p.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
         return str(p)
 
-    def test_probe_then_top_up_local_fills(self):
+    def test_tail_confirm_local_fills_full_weight(self):
+        """261216-v2：14:30 尾盘确认（合成日线）→ 735_First 满额建仓，按合成日 close 成交。"""
         from paper_trade import engine
         # 初始化本地账户（不需要雪球凭证/基线）
         res = engine.adopt_baseline()
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["cash"], 1_000_000.0)
-        # 盘中 10:06 → 试探按 11-24 收盘价 10.5 成交
+        # 14:32 尾盘确认 → 按 11-24 合成日收盘价 10.5 满额成交（约 10%）
         res = engine.finalize_intraday(
             {"json": self._write(self._report())},
-            now=datetime(2026, 11, 24, 10, 6, tzinfo=BJT))
+            now=datetime(2026, 11, 24, 14, 32, tzinfo=BJT))
         self.assertEqual(res["status"], "confirmed")
         con = self.db()
         try:
             h = store.holding_get(con, "000001.SZ")
-            self.assertEqual(h["qty"], 3100)
+            self.assertGreater(h["qty"], 9000)    # 约 10%（不再是 1/3 试探）
             self.assertEqual(store.get_account(con)["initial_cash"], 1_000_000.0)
+            metas = store.active_position_meta(con)
+            self.assertEqual([(m["code"], m["strategy"], m["hold_days"]) for m in metas],
+                             [("000001.SZ", "first735", 12)])
         finally:
             con.close()
-        # 当晚 PM 确认 → 次日(12-07) 10:10 按开盘价 10.2 补满到 ~10%
+        # 当晚 PM 报告仍含首次触发，但已持仓 → 不重复开仓
         res2 = engine.finalize_from_report({"json": self._write(
             self._report(session="PM", asof="2026-11-24"))})
         self.assertEqual(res2["status"], "created")
-        res3 = engine.execute_due(now=datetime(2026, 12, 7, 10, 10, tzinfo=BJT))
-        self.assertEqual(res3["status"], "confirmed")
         con = self.db()
         try:
-            h = store.holding_get(con, "000001.SZ")
-            self.assertGreater(h["qty"], 9000)   # 约 10% 仓位
             # 快照可用（页面数据源）
             sync = store.latest_sync(con)
             self.assertEqual(sync["ok"], 1)

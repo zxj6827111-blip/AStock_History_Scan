@@ -36,8 +36,8 @@ DEFAULTS: dict = {
     "eod_time": "15:12",               # 收盘后最终快照时刻
     "ignore_minor": 0.5,               # 权重微调忽略阈值（百分点，交 easytrader）
     "weight_tolerance": 1.5,          # 漂移/对账容差（百分点）
-    # 内部键沿用旧名：b8=D8 执行档、s1c=S1_C、d_v1=A_V1、d_v2=A_V2（账本 position_meta.strategy 历史数据兼容）
-    "strategy_priority": ["b8", "s1c", "d_v1", "d_v2"],
+    # 内部键沿用旧名：b8=D8 执行档、s1c=S1_C、d_v1=A_V1、d_v2=A_V2、first735=735_First（账本 position_meta.strategy 历史数据兼容）
+    "strategy_priority": ["first735", "b8", "s1c", "d_v1", "d_v2"],
     # 客户机本机模拟盘（2026-11-25）：首次启用时自动生成 settings.local.json，
     # 之后每台客户机独立跑本地账本；盘中试探默认关闭，避免晚 20 分钟的信号价成交。
     "client_auto_plan": True,
