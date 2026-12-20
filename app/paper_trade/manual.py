@@ -430,7 +430,8 @@ def _build_ticket(con, payload: dict, *, for_execute=False) -> dict:
     q = _quote(con, t["code"], t.get("custom_price"))
     px = q["price"]
     fees_cfg = config.settings().get("fees") or {}
-    cash = float(acct["cash"] or 0)
+    # 执行修正版：卖出资金下一交易日可用（当日可用现金 + 已到期的待结算资金）
+    cash = store.usable_cash(con, q["trade_date"])
     if t["side"] == "buy":
         row = rows.get(t["code"])
         existing = store.holding_get(con, t["code"])
@@ -677,6 +678,10 @@ def execute(payload: dict) -> dict:
                 fill = None
                 rejected = None
                 with con:
+                    # 执行修正版：卖出资金下一交易日可用——先结算到期的待结算资金
+                    if store.settle_pending_cash(con, str(t["trade_date"])) > 0:
+                        account = store.get_account(con) or account
+                        cash = float(account["cash"] or 0)
                     if t["side"] == "buy":
                         res = local_match.execute_manual_buy(
                             con, t["code"], t.get("name") or t["code"],

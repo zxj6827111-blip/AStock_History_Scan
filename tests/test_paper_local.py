@@ -247,6 +247,97 @@ class TestExecute(LocalTestBase):
         finally:
             con.close()
 
+    def test_sell_proceeds_unavailable_same_day_settle_next_day(self):
+        # 执行修正版 #3：卖出资金下一交易日可用（当日记 pending_cash，次日结算）
+        con = self.db()
+        try:
+            with con:
+                store.holding_set(con, "000001.SZ", "平安银行", 1000, 10.0)
+                store.position_meta_open(con, "000001.SZ", "b8", "2026-M10",
+                                         "2026-11-23", entry_ref=10.0, stop=9.5)
+            prices = local_match.prepare_prices(con, ["000001.SZ"])
+            res = local_match.execute_plan(
+                con, self._plan(exits=[{"code": "000001.SZ", "reason": "退出"}],
+                                kind="eod"),
+                "2026-11-24", prices, self._settings())
+            self.assertEqual(len(res["fills"]), 1)
+            acct = store.get_account(con)
+            self.assertEqual(acct["cash"], 1_000_000.0)   # 卖出资金当日不可用
+            self.assertGreater(acct["pending_cash"], 0)   # 尚未结算
+            self.assertEqual(acct["pending_cash_date"], "2026-11-24")
+            # 当日可用现金不含待结算
+            self.assertAlmostEqual(store.usable_cash(con, "2026-11-24"), acct["cash"])
+            # 下一交易日结算入账
+            settled = store.settle_pending_cash(con, "2026-11-25")
+            self.assertGreater(settled, 9000)
+            self.assertAlmostEqual(store.usable_cash(con, "2026-11-25"),
+                                   1_000_000.0 + settled)
+            acct2 = store.get_account(con)
+            self.assertGreater(acct2["cash"], 1_000_000.0)
+            self.assertEqual(acct2["pending_cash"], 0)
+        finally:
+            con.close()
+
+    def test_gap_up_below_95_allowed(self):
+        # 对照：次日开盘跳空 +4.76%（< 9.5%）正常买入
+        con = self.db()
+        try:
+            con2 = sqlite3.connect(self.slice)
+            con2.execute("INSERT INTO bars VALUES ('000001','2026-11-26',11.0,11.2,10.9,11.1,1e6)")
+            con2.commit()
+            con2.close()
+            prices = local_match.prepare_prices(con, ["000001.SZ"])
+            # 前收 10.5（11-24）→ 11-26 开盘 11.0：+4.76% < 9.5% → 允许
+            ok = local_match.execute_plan(
+                con, self._plan(buys=[{"code": "000001.SZ", "weight": 5.0}], kind="eod"),
+                "2026-11-26", prices, self._settings())
+            self.assertEqual(len(ok["fills"]), 1)
+        finally:
+            con.close()
+
+    def test_gap_up_at_least_95_rejected(self):
+        # 前收 10.0（11-25 收盘 10.0）→ 开盘 10.98 = +9.8% ≥ 9.5%（未到涨停 11.0）→ 不买入
+        con = self.db()
+        try:
+            con2 = sqlite3.connect(self.slice)
+            con2.execute("INSERT INTO bars VALUES ('000005','2026-11-25',9.9,10.1,9.8,10.0,1e6)")
+            con2.execute("INSERT INTO bars VALUES ('000005','2026-11-26',10.98,11.2,10.9,11.1,1e6)")
+            con2.commit()
+            con2.close()
+            prices = local_match.prepare_prices(con, ["000005.SZ"])
+            res = local_match.execute_plan(
+                con, self._plan(buys=[{"code": "000005.SZ", "name": "跳空测试",
+                                       "weight": 5.0}], kind="eod"),
+                "2026-11-26", prices, self._settings())
+            self.assertEqual(res["fills"], [])
+            self.assertTrue(any("9.5" in r["reason"] for r in res["rejected"]))
+        finally:
+            con.close()
+
+    def test_suspended_exit_marked_pending_exit(self):
+        # 执行修正版 #2：停牌/无报价 → 拒绝原因带 pending_exit，由引擎写回 pending_exit
+        con = self.db()
+        try:
+            from paper_trade import engine
+            with con:
+                store.holding_set(con, "000004.SZ", "停牌样本", 1000, 10.0)
+                store.position_meta_open(con, "000004.SZ", "b8", "2026-M10",
+                                         "2026-11-23", entry_ref=10.0, stop=9.5)
+            prices = local_match.prepare_prices(con, ["000004.SZ"])
+            plan = self._plan(exits=[{"code": "000004.SZ", "strategy": "b8",
+                                      "month_id": "2026-M10", "reason": "止损"}],
+                              kind="eod")
+            res = local_match.execute_plan(con, plan, "2026-11-24", prices, self._settings())
+            self.assertEqual(res["fills"], [])
+            self.assertTrue(any(r.get("pending_exit") for r in res["rejected"]))
+            # 引擎 _apply_local_positions 写回 pending_exit
+            plan["intents"] = {"buys": [], "exits": plan["intents"]["exits"], "holds": []}
+            engine._apply_local_positions(con, plan, res, "2026-11-24")
+            m = [x for x in store.active_position_meta(con) if x["code"] == "000004.SZ"][0]
+            self.assertIn("延后退出", m.get("pending_exit") or "")
+        finally:
+            con.close()
+
     def test_legacy_mixed_plan_executes_exit_but_not_d_v2_buy(self):
         from paper_trade import engine
         con = self.db()
@@ -398,7 +489,7 @@ class TestEngineLocal(LocalTestBase):
         super().tearDown()
 
     def _report(self, session="INTRADAY", asof="2026-11-24"):
-        """261216-v2：INTRADAY 为 14:30 尾盘确认（合成日线）档；735_First 当日首次触发。"""
+        """261216-v2 执行修正版 #4：INTRADAY 为合成日线观察档（只观察不下单）；735_First 首次触发。"""
         return {
             "schema": "survivor_report_v1", "month_id": "2026-M10",
             "asof_date": asof, "session": session,
@@ -425,34 +516,48 @@ class TestEngineLocal(LocalTestBase):
         p.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
         return str(p)
 
-    def test_tail_confirm_local_fills_full_weight(self):
-        """261216-v2：14:30 尾盘确认（合成日线）→ 735_First 满额建仓，按合成日 close 成交。"""
+    def test_tail_1430_observes_and_pm_fills_next_open(self):
+        """261216-v2 执行修正版 #4：14:30 合成日线只观察（不建仓）；当晚 PM 计划次日开盘建仓。"""
         from paper_trade import engine
         # 初始化本地账户（不需要雪球凭证/基线）
         res = engine.adopt_baseline()
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["cash"], 1_000_000.0)
-        # 14:32 尾盘确认 → 按 11-24 合成日收盘价 10.5 满额成交（约 10%）
+        # 14:32 尾盘观察 → 只落观察记录，不成交
         res = engine.finalize_intraday(
             {"json": self._write(self._report())},
             now=datetime(2026, 11, 24, 14, 32, tzinfo=BJT))
-        self.assertEqual(res["status"], "confirmed")
+        self.assertEqual(res["status"], "observed")
+        self.assertEqual(len(res["observations"]), 1)
+        con = self.db()
+        try:
+            self.assertIsNone(store.holding_get(con, "000001.SZ"))  # 尾盘不建仓
+            self.assertEqual(store.active_position_meta(con), [])
+        finally:
+            con.close()
+        # 当晚 PM 报告 → 次日开盘（11-24）按合成日 close 10.5 建仓 735_First 10%、x=12
+        res2 = engine.finalize_from_report({"json": self._write(
+            self._report(session="PM", asof="2026-11-23"))})
+        self.assertEqual(res2["status"], "created")
+        con = self.db()
+        try:
+            plan = store.due_plan(con, "2026-11-24")
+            self.assertEqual([(b["code"], b["strategy"], b["hold_days"])
+                              for b in plan["intents"]["buys"]],
+                             [("000001.SZ", "first735", 12)])
+            self.assertIsNone(plan["intents"]["buys"][0].get("target_pct"))
+        finally:
+            con.close()
+        ex = engine.execute_due(now=datetime(2026, 11, 24, 10, 6, tzinfo=BJT))
+        self.assertEqual(ex["status"], "confirmed")
         con = self.db()
         try:
             h = store.holding_get(con, "000001.SZ")
-            self.assertGreater(h["qty"], 9000)    # 约 10%（不再是 1/3 试探）
+            self.assertGreater(h["qty"], 9000)    # 约 10%
             self.assertEqual(store.get_account(con)["initial_cash"], 1_000_000.0)
             metas = store.active_position_meta(con)
             self.assertEqual([(m["code"], m["strategy"], m["hold_days"]) for m in metas],
                              [("000001.SZ", "first735", 12)])
-        finally:
-            con.close()
-        # 当晚 PM 报告仍含首次触发，但已持仓 → 不重复开仓
-        res2 = engine.finalize_from_report({"json": self._write(
-            self._report(session="PM", asof="2026-11-24"))})
-        self.assertEqual(res2["status"], "created")
-        con = self.db()
-        try:
             # 快照可用（页面数据源）
             sync = store.latest_sync(con)
             self.assertEqual(sync["ok"], 1)

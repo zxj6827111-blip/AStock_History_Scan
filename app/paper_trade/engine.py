@@ -143,14 +143,17 @@ def finalize_from_report(info: dict) -> dict:
         store.release_lock(lock)
 
 
-# ---------------- 盘中试探（INTRADAY 档，报告 S3 打法） ----------------
+# ---------------- 盘中观察（INTRADAY 档，合成日线只观察不生成订单） ----------------
 
 def finalize_intraday(info: dict, now=None) -> dict:
-    """盘中档出现 D8 新买信号 → 1/3 试探（交易时段内立即执行）。
+    """盘中档（INTRADAY）：30 分钟实时合成日线只作观察或预警，不生成订单。
 
-    - 只在 09:30–11:30 / 13:00–15:00 执行（午休/收盘后的档只跳过）；
-    - 只买不卖；已持仓/本月开过仓的票不重复试探（台账去重）；
-    - dry-run 只落计划快照；live 与 EOD 走同一套三重开关 + 对账。
+    执行修正版（2026-12-19）#4：
+    - 30 分钟数据只作观察或预警；14:30 提前建仓属于不同的入场方式，
+      需单独记录和评估，不得与次日开盘回测混为一组；
+    - 持仓的盘中止损也不得冒充本版「收盘确认、下一报价日开盘退出」的历史规则。
+    因此本函数只落「观察记录」（status=observed 的观察计划，buys 恒为空），
+    绝不向交易后端提交任何调仓请求。
     """
     if config.disabled():
         return {"status": "disabled"}
@@ -160,21 +163,21 @@ def finalize_intraday(info: dict, now=None) -> dict:
     try:
         rep = signals.load_report(report_path, allow_intraday=True)
     except (signals.SignalError, OSError) as exc:
-        config.log(f"盘中试探跳过：{exc}")
+        config.log(f"盘中观察跳过：{exc}")
         return {"status": "error", "error": str(exc)}
     if str(rep.get("session")) != "INTRADAY":
         return {"status": "skip_session"}
     now = now or config.now_bjt()
     today = now.strftime("%F")
     if str(rep.get("asof_date")) != today:
-        return {"status": "skip_stale"}   # 隔日归档/回填不试探
+        return {"status": "skip_stale"}   # 隔日归档/回填不观察
     if not _in_trading_session(now):
         return {"status": "outside_market_hours"}
     try:
         rules = signals.load_month_rules(str(rep["month_id"]),
                                          config.month_rules_dir())
     except (signals.SignalError, OSError) as exc:
-        config.log(f"盘中试探跳过：{exc}")
+        config.log(f"盘中观察跳过：{exc}")
         return {"status": "error", "error": str(exc)}
     lock = store.acquire_lock()
     if lock is None:
@@ -186,15 +189,18 @@ def finalize_intraday(info: dict, now=None) -> dict:
             month_positions = store.month_positions(con, str(rep["month_id"]))
             intents = signals.build_intraday_intents(rep, rules, held,
                                                      month_positions)
-            if not intents["buys"]:
+            obs = intents.get("observations") or []
+            if not obs:
                 return {"status": "no_probe",
-                        "excluded": intents["excluded"]}
+                        "observations": [],
+                        "excluded": intents["excluded"],
+                        "warnings": intents["warnings"]}
             hhmm = str(rep.get("asof_time") or "").replace(":", "") or "0000"
             sh = signals.semantic_hash(rep)
             plan = {
                 "plan_schema": "paper_plan_v1",
-                "kind": "intraday_probe",
-                "plan_id": f"{_portfolio_label()}|{today}|probe|{hhmm}|{sh[:12]}",
+                "kind": "intraday_observe",
+                "plan_id": f"{_portfolio_label()}|{today}|observe|{hhmm}|{sh[:12]}",
                 "month_id": rep.get("month_id"),
                 "signal_date": today,
                 "execute_trade_date": today,
@@ -205,51 +211,32 @@ def finalize_intraday(info: dict, now=None) -> dict:
                 "regime": intents["regime"],
                 "segment_id": intents["segment_id"],
                 "total_weight_cap": intents["total_weight_cap"],
-                "buys": intents["buys"], "exits": [], "holds": [],
-                "excluded": intents["excluded"],
-                "warnings": intents["warnings"],
+                "buys": [], "exits": [], "holds": [],
+                "excluded": obs + (intents.get("excluded") or []),
+                "warnings": intents.get("warnings") or [],
                 "target_weights": {},
-                "status": "planned",
+                "status": "observed",
                 "created_at_bjt": config.iso_bjt(),
             }
             res = store.upsert_plan(con, plan)
         if res == "exists":
             return {"status": "exists", "plan_id": plan["plan_id"]}
         if res == "conflict":
-            config.log(f"盘中试探计划冲突 {plan['plan_id']}（需人工处理）")
+            config.log(f"盘中观察计划冲突 {plan['plan_id']}（需人工处理）")
             return {"status": "conflict", "plan_id": plan["plan_id"]}
+        with con:
+            store.mark_plan(con, plan["plan_id"], "observed", {
+                "executed_at": config.iso_bjt(), "mode": "observe",
+                "note": "执行修正版 #4：30 分钟合成日线只生成观察记录，不生成订单",
+                "observations": obs})
         plan_row = store.get_plan(con, plan["plan_id"])
         report.write_plan_snapshot(plan_row)
-        if config.mode() == "dry_run":
-            try:
-                _, audit = _policy_filter_plan(plan_row)
-            except Exception as exc:  # noqa: BLE001
-                return _policy_error(con, plan_row, exc)
-            status = "needs_review" if audit else "dry_run"
-            result = {"executed_at": config.iso_bjt(), "mode": "dry_run",
-                      "note": "盘中试探 dry-run：不发请求、不动台账"}
-            if audit:
-                result["policy_filter"] = audit
-            with con:
-                store.mark_plan(con, plan["plan_id"], status, result)
-            report.write_plan_snapshot(store.get_plan(con, plan["plan_id"]))
-            report.refresh_public_snapshot()
-            config.log(f"盘中试探 dry-run {plan['plan_id']}：{status}")
-            return {"status": status, "plan_id": plan["plan_id"]}
-        if config.mode() != "live":
-            return {"status": "blocked_mode", "mode": config.mode()}
-        if _backend() == "local":
-            if store.get_account(con) is None:
-                return {"status": "blocked_local_account"}
-        else:
-            if not config.live_arming_ready():
-                return {"status": "blocked_arming"}
-            if store.baseline(con) is None:
-                return {"status": "blocked_baseline"}
-        result = _execute_live(con, plan_row, today, config.settings())
-        return result
+        report.refresh_public_snapshot()
+        config.log(f"盘中观察 {plan['plan_id']}：观察 {len(obs)} 条，不生成订单")
+        return {"status": "observed", "plan_id": plan["plan_id"],
+                "observations": obs}
     except Exception as exc:  # noqa: BLE001
-        config.log(f"盘中试探异常：{_err(exc)}")
+        config.log(f"盘中观察异常：{_err(exc)}")
         return {"status": "error", "error": _err(exc)}
     finally:
         con.close()
@@ -711,6 +698,18 @@ def _apply_local_positions(con, plan, result, today) -> None:
             store.close_position(con, code, str(e.get("strategy") or ""),
                                  str(e.get("month_id") or month_id),
                                  str(e.get("reason") or ""), today)
+    # 261216-v2 执行修正版 #2：退出触发但停牌/无报价/跌停/涨停未成交 → 记 pending_exit，
+    # 下一可成交报价日开盘继续退出（不得伪造已成交退出）
+    for j in result.get("rejected") or []:
+        if j.get("side") != "sell" or not j.get("pending_exit"):
+            continue
+        code = str(j.get("code") or "")
+        e = exit_by_code.get(code) or {}
+        if e:
+            store.position_meta_set_pending_exit(
+                con, code, str(e.get("strategy") or ""),
+                str(e.get("month_id") or month_id),
+                f"{e.get('reason') or '退出'}（{j.get('reason') or '未成交'}，延后退出）")
     for h in intents.get("holds") or []:
         if h.get("weight_target") is None:
             continue

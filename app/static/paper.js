@@ -304,6 +304,7 @@
   /* 内部策略键沿用旧名（账本/历史计划兼容），展示用 261216-v2 名称（705→735_First 用 first735 策略键） */
   const STRATEGY_LABEL = {b8: "D8", s1c: "S1_C", d_v1: "A_V1", d_v2: "A_V2", first735: "735_First", adopted: "基线"};
   const PLAN_STATUS_LABEL = {planned: "待执行", dry_run: "演练（未下单）", confirmed: "已执行",
+    observed: "盘中观察（不下单）",
     missed: "已错过（不追单）", superseded: "已被新计划替换", rejected: "已拒绝",
     conflict: "计划冲突", needs_review: "待复核", unknown: "状态未知", submitting: "提交中"};
 
@@ -408,7 +409,7 @@
     const p = planned || plans[0];
     const historical = p.status !== "planned";
     const s = d.summary || {};
-    const kindText = p.kind === "intraday_probe" ? "盘中试探" : "盘后计划";
+    const kindText = p.kind === "intraday_probe" ? "盘中观察（旧试探）" : (p.kind === "intraday_observe" ? "盘中观察（合成日线·不下单）" : "盘后计划");
     const statusText = PLAN_STATUS_LABEL[p.status] || p.status || "—";
     const { details, observations, blocked, regular, noNew } = renderPlanGroupsHtml(p, historical);
     const freshnessText = planned

@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS position_meta (
   hold_days INTEGER,
   stop REAL, target REAL,
   stop_pct REAL, target_pct REAL,
+  pending_exit TEXT,
   status TEXT NOT NULL DEFAULT 'open',
   opened_at TEXT NOT NULL,
   closed_at TEXT, exit_reason TEXT,
@@ -96,6 +97,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   cash REAL NOT NULL,
   initial_cash REAL NOT NULL,
+  pending_cash REAL NOT NULL DEFAULT 0,
+  pending_cash_date TEXT,
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS holdings (
@@ -190,6 +193,17 @@ def connect(path=None) -> sqlite3.Connection:
     if "hold_days" not in cols:
         con.execute("ALTER TABLE position_meta ADD COLUMN hold_days INTEGER")
         con.commit()
+    # 261216-v2 执行修正版（2026-12-19）：停牌/无报价时延后退出，记待成交原因
+    if "pending_exit" not in cols:
+        con.execute("ALTER TABLE position_meta ADD COLUMN pending_exit TEXT")
+        con.commit()
+    acols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
+    if "pending_cash" not in acols:
+        con.execute("ALTER TABLE accounts ADD COLUMN pending_cash REAL NOT NULL DEFAULT 0")
+        con.commit()
+    if "pending_cash_date" not in acols:
+        con.execute("ALTER TABLE accounts ADD COLUMN pending_cash_date TEXT")
+        con.commit()
     pcols = {r[1] for r in con.execute("PRAGMA table_info(plans)")}
     if "kind" not in pcols:
         con.execute("ALTER TABLE plans ADD COLUMN kind TEXT NOT NULL DEFAULT 'eod'")
@@ -279,6 +293,8 @@ def upsert_plan(con, plan: dict) -> str:
             else:
                 conflict = row["status"]
     status = "conflict" if conflict else "planned"
+    if kind != "eod" and str(plan.get("status") or "") == "observed":
+        status = "observed"   # 执行修正版 #4：盘中合成日线只观察、不生成订单
     con.execute(
         "INSERT INTO plans (plan_id, kind, month_id, signal_date, execute_trade_date,"
         " source_report, source_built_at, config_hash, signal_hash, regime,"
@@ -455,6 +471,7 @@ def position_meta_open(con, code: str, strategy: str, month_id: str,
         " stop=excluded.stop, target=excluded.target,"
         " stop_pct=COALESCE(excluded.stop_pct, stop_pct),"
         " target_pct=COALESCE(excluded.target_pct, target_pct),"
+        " pending_exit=NULL,"
         " status='open', closed_at=NULL, exit_reason=NULL",
         (code, strategy, month_id, entry_date, entry_ref, int(approx),
          int(is_probe), entry_segment, hold_days, stop, target, stop_pct,
@@ -486,9 +503,20 @@ def position_meta_update_levels(con, code: str, strategy: str, month_id: str,
         (stop, target, stop_pct, target_pct, code, strategy, month_id))
 
 
+def position_meta_set_pending_exit(con, code: str, strategy: str,
+                                   month_id: str, reason: str | None) -> None:
+    """261216-v2 执行修正版 #2：退出触发但停牌/无报价/跌停未成交 → 记待成交原因，
+    下一可成交报价日继续退出；成交后清空。"""
+    con.execute(
+        "UPDATE position_meta SET pending_exit=? WHERE code=? AND strategy=? "
+        "AND month_id=? AND status='open'",
+        (reason, code, strategy, month_id))
+
+
 def close_position(con, code: str, strategy: str, month_id: str,
                    reason: str, date: str) -> None:
-    con.execute("UPDATE position_meta SET status='closed', closed_at=?, exit_reason=? "
+    con.execute("UPDATE position_meta SET status='closed', closed_at=?, exit_reason=?,"
+                " pending_exit=NULL "
                 "WHERE code=? AND strategy=? AND month_id=? AND status='open'",
                 (date, reason, code, strategy, month_id))
 
@@ -561,6 +589,45 @@ def create_account(con, cash: float) -> None:
 def update_account_cash(con, cash: float) -> None:
     con.execute("UPDATE accounts SET cash=?, updated_at=? WHERE id=1",
                 (round(float(cash), 2), config.iso_bjt()))
+
+
+def add_pending_cash(con, amount: float, trade_date: str) -> None:
+    """卖出资金下一交易日可用（执行修正版）：先记 pending_cash，成交次日起可动用。"""
+    if amount <= 0:
+        return
+    con.execute(
+        "UPDATE accounts SET pending_cash=ROUND(pending_cash+?, 2),"
+        " pending_cash_date=CASE WHEN pending_cash_date IS NULL OR pending_cash_date<?"
+        " THEN ? ELSE pending_cash_date END, updated_at=? WHERE id=1",
+        (round(float(amount), 2), trade_date, trade_date, config.iso_bjt()))
+
+
+def settle_pending_cash(con, today: str) -> float:
+    """把 pending_cash_date < today 的卖出资金转入可用现金；返回转入金额。"""
+    r = con.execute("SELECT pending_cash, pending_cash_date FROM accounts WHERE id=1").fetchone()
+    if r is None:
+        return 0.0
+    amt = float(r["pending_cash"] or 0.0)
+    dt = r["pending_cash_date"]
+    if amt <= 0 or not dt or str(dt) >= str(today):
+        return 0.0
+    con.execute(
+        "UPDATE accounts SET cash=ROUND(cash+?, 2), pending_cash=0, pending_cash_date=NULL,"
+        " updated_at=? WHERE id=1", (amt, config.iso_bjt()))
+    return amt
+
+
+def usable_cash(con, today: str) -> float:
+    """可用现金（只读口径）：当日可用现金 + 已到期（pending_cash_date < today）的待结算资金。"""
+    r = con.execute("SELECT cash, pending_cash, pending_cash_date FROM accounts WHERE id=1").fetchone()
+    if r is None:
+        return 0.0
+    cash = float(r["cash"] or 0.0)
+    pc = float(r["pending_cash"] or 0.0)
+    dt = r["pending_cash_date"]
+    if pc > 0 and dt and str(dt) < str(today):
+        cash += pc
+    return round(cash, 2)
 
 
 def holdings_list(con) -> list[dict]:

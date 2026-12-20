@@ -606,8 +606,8 @@ def _run_survivor_report(root: Path, log_path: Path, trigger: str = "") -> None:
                            f"{paper_res.get('plan_id') or ''}")
         except Exception as exc:  # noqa: BLE001
             _log(log_path, f"模拟盘定稿异常（不影响主流程）：{type(exc).__name__}: {exc}")
-    # 模拟盘盘中确认：INTRADAY 档 14:30 尾盘确认（合成日线）满足段末信号 → 尾盘建仓
-    # （261216-v2 §7.3：09:30–14:00 雷达期只观察不下单；严禁按 30 分钟 K 线交易）
+    # 模拟盘盘中观察：INTRADAY 档（合成日线）只生成观察记录，不生成订单
+    # （261216-v2 §7.3 + 执行修正版 #4：09:30–14:00 雷达期只观察；14:30 提前建仓属独立执行分支）
     if paper_engine is not None and trigger == "INTRADAY" and not gen_failed:
         try:
             probe_res = paper_engine.finalize_intraday(info)

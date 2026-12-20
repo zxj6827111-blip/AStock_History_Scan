@@ -116,6 +116,44 @@ def next_trade_date_fallback(date: str, dates: list[str],
     return None, None
 
 
+def add_trading_days(date_str: str, n: int, dates: list[str] | None = None) -> str | None:
+    """返回 date_str 之后第 n 个交易日（date_str 本身不计；n<=0 返回 date_str）。
+
+    真实日历优先；日历覆盖不到的部分按工作日顺延估算（与 trading_days_held 同口径）。
+    """
+    if not date_str:
+        return None
+    if n <= 0:
+        return date_str
+    try:
+        cur = datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return None
+    if dates:
+        after = [d for d in dates if d > date_str]
+        if len(after) >= n:
+            return after[n - 1]
+        remaining = n - len(after)
+        if after:
+            cur = datetime.strptime(after[-1], "%Y-%m-%d")
+            remaining = n - len(after)
+        else:
+            # 日历整体不覆盖 date_str 之后：从日历末日或 date_str 中较晚者开始按工作日估
+            last_cal = datetime.strptime(dates[-1], "%Y-%m-%d")
+            if last_cal > cur:
+                cur = last_cal
+        while remaining > 0:
+            cur += timedelta(days=1)
+            if cur.weekday() < 5:
+                remaining -= 1
+        return cur.strftime("%Y-%m-%d")
+    while n > 0:
+        cur += timedelta(days=1)
+        if cur.weekday() < 5:
+            n -= 1
+    return cur.strftime("%Y-%m-%d")
+
+
 def trading_days_held(entry_date: str, asof_date: str,
                       dates: list[str] | None = None) -> int:
     """计算 [entry_date, asof_date] 闭区间内的已持有交易日数（不含未来）。

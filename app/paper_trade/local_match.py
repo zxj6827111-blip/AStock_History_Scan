@@ -249,7 +249,9 @@ def execute_manual_sell(con, code: str, name: str, qty: int, px: float,
             return {"rejected": "跌停卖不出", "cash": cash}
     gross = qty * px
     fee, tax, transfer = calc_fees("sell", gross, fees_cfg)
-    cash += gross - fee - tax - transfer
+    proceeds = round(gross - fee - tax - transfer, 2)
+    # 执行修正版 #3：卖出资金下一交易日可用（记 pending_cash，次日结算）
+    store.add_pending_cash(con, proceeds, today)
     store.holding_set(con, code, h.get("name") or name, held - qty,
                       float(h.get("avg_cost") or 0))
     store.trade_insert(con, today, slot, code, "sell", qty, px, fee, tax,
@@ -261,7 +263,7 @@ def execute_manual_sell(con, code: str, name: str, qty: int, px: float,
     return {"fill": {"code": code, "name": h.get("name") or name, "side": "sell",
                      "qty": qty, "price": px, "amount": round(gross, 2),
                      "fee": fee, "tax": tax, "transfer_fee": transfer},
-            "cash": cash}
+            "cash": cash, "pending_cash_delta": proceeds}
 
 
 def snapshot(con, prices: Prices, today: str | None = None) -> dict:
@@ -312,13 +314,14 @@ def snapshot(con, prices: Prices, today: str | None = None) -> dict:
             "pnl": pnl, "pnl_pct": pnl_pct,
         })
     cash = round(float(acct["cash"]), 2)
-    total = round(cash + mv_total, 2)
+    pending_cash = round(float(acct.get("pending_cash") or 0.0), 2)
+    total = round(cash + pending_cash + mv_total, 2)
     for p in positions:
         p["weight"] = round(p["market_value"] / total * 100.0, 2) if total else 0.0
     positions.sort(key=lambda x: -x["weight"])
     day_total = sum(p["day_pnl"] for p in positions if p["day_pnl"] is not None)
     pnl_total = sum(p["pnl"] for p in positions if p["pnl"] is not None)
-    return {"ok": True, "cash": cash, "total": total,
+    return {"ok": True, "cash": cash, "pending_cash": pending_cash, "total": total,
             "market_value": round(mv_total, 2),
             "initial": float(acct["initial_cash"] or 0),
             "day_pnl": round(day_total, 2), "unrealized_pnl": round(pnl_total, 2),
@@ -344,11 +347,16 @@ def execute_plan(con, plan: dict, today: str, prices: Prices,
                  settings: dict, slot: str = "") -> dict:
     """执行计划（本地撮合）。只写本地账本；返回 fills/rejected 明细。
 
-    先卖后买（释放现金）；权重定量按执行前总资产；费用按 settings.fees。
+    先卖后买（现金结算按 T+1：卖出资金下一交易日可用，执行修正版 #3）；
+    权重定量按执行前总资产；费用按 settings.fees；
+    次日开盘跳空 ≥ +9.5% 不买入；停牌/跌停/涨停未成交的退出由调用方记 pending_exit。
     """
     acct = store.get_account(con)
     if acct is None:
         raise LocalMatchError("本地账户未初始化（先运行 cli baseline --adopt）")
+    settled = store.settle_pending_cash(con, today)
+    if settled > 0:
+        acct = store.get_account(con) or acct
     kind = str(plan.get("kind") or "eod")
     intents = plan.get("intents") or {}
     fees_cfg = settings.get("fees") or {}
@@ -371,18 +379,20 @@ def execute_plan(con, plan: dict, today: str, prices: Prices,
             return
         px, why = fill_price(prices, code, today, kind)
         if px is None:
-            rejected.append({"code": code, "side": "sell", "reason": why})
+            rejected.append({"code": code, "side": "sell", "reason": why,
+                             "pending_exit": True})
             return
         prev = prices.prev_close(code, today)
         if prev:
             _, down = limit_prices(code, h.get("name") or name, prev)
             if px <= down + 1e-9:
                 rejected.append({"code": code, "side": "sell",
-                                 "reason": "跌停卖不出"})
+                                 "reason": "跌停卖不出", "pending_exit": True})
                 return
         amount = sellable * px
         fee, tax, transfer = calc_fees("sell", amount, fees_cfg)
-        cash += amount - fee - tax - transfer
+        proceeds = round(amount - fee - tax - transfer, 2)
+        store.add_pending_cash(con, proceeds, today)   # 卖出资金下一交易日可用
         store.holding_set(con, code, h.get("name") or name,
                           int(h["qty"]) - sellable, float(h["avg_cost"] or 0))
         store.trade_insert(con, today, slot, code, "sell", sellable, px,
@@ -404,6 +414,11 @@ def execute_plan(con, plan: dict, today: str, prices: Prices,
             if px >= up - 1e-9:
                 rejected.append({"code": code, "side": "buy",
                                  "reason": "涨停买不进"})
+                return
+            # 261216-v2 执行修正版：次日开盘跳空达到 +9.5% 不买入
+            if prev > 0 and (px / prev - 1.0) * 100.0 >= 9.5:
+                rejected.append({"code": code, "side": "buy",
+                                 "reason": "开盘跳空 ≥9.5%，不买入（261216-v2）"})
                 return
         lots = int(budget // (px * 100.0))
         while lots > 0:

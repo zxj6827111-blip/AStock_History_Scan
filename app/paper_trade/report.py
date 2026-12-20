@@ -68,6 +68,8 @@ def refresh_public_snapshot() -> dict:
         fills = store.trades_recent(con, 80)   # 真实成交（本地账本）
         manual_orders = store.manual_orders_recent(con, 30)
         last_market_as_of = store.latest_market_as_of(con)
+        acct_row = store.get_account(con)
+        pending_cash = (acct_row.get("pending_cash") if acct_row else None)
     finally:
         con.close()
 
@@ -236,6 +238,7 @@ def refresh_public_snapshot() -> dict:
             "entry_date": entry_dt, "entry_ref": m.get("entry_ref"),
             "entry_segment": m.get("entry_segment"),
             "hold_days": m.get("hold_days"),
+            "pending_exit": m.get("pending_exit"),
             "held_days": held_days,
             "approx_entry": bool(m.get("approx_entry")),
             "stop": m.get("stop"), "target": m.get("target")})
@@ -277,6 +280,8 @@ def refresh_public_snapshot() -> dict:
         "execute_time": s.get("execute_time"), "catchup_until": s.get("catchup_until"),
         "total": total,
         "cash": float(sync.get("cash")) if ok_sync and sync.get("cash") is not None else None,
+        "pending_cash": (round(float(pending_cash), 2)
+                         if ok_sync and pending_cash is not None else None),
         "market_value": (float(sync.get("market_value"))
                          if ok_sync and sync.get("market_value") is not None else None),
         "total_weight": round(sum(p["weight"] for p in positions), 2),

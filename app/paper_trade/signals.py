@@ -1,19 +1,30 @@
 """盘后信号定稿：指定归档报告 → 四类策略意图 → 调仓计划（含语义哈希）。
 
-口径（2026-11-23 实施计划 + 261216-v2 方法论升级）：
+口径（2026-11-23 实施计划 + 261216-v2 方法论 + 261216-v2 执行修正版 2026-12-19）：
 - 只读生成器 stdout 指向的归档 JSON；不读 latest.json；
 - Regime 优先（261216-v2 §5.1）：Bear/下跌/非下跌三档决定哪些信号可做；
   非下跌市主力信号 735_First（x=12，替代原 S3_D8）；S1_C 仅 Bear/下跌做；S2_D 仅下跌做；
   当月基准 > +5% 强上涨月仓位降为 1/4（§6）；
 - 735_First（内部策略键 first735）：非下跌市 S1→S2→S3 末首次满足 0<MTM12≤8% + DIF>DEA + 735 春天/刚进夏天
-  （同票当月仅首次，跨段去重）；次日开盘（或 14:30 合成日线确认尾盘）；x=12、−5% 止损、不设 +3% 止盈；Bear/下跌严禁；
-- D8（内部策略键沿用 b8）：S2 段下跌市 S2_D（+1.24%）；非下跌市 D8 已降级观察（原 S3_D8 由 735_First 替代）；
-  Bear/下跌禁 S3_D8；优先水下金叉；拦截 no_chase / 金叉日 >7% / MA120 刚破位；
+  （同票当月仅首次，跨段去重）；次日开盘入场；x=12、−5% 止损、不设 +3% 止盈；Bear/下跌严禁；
+- D8（内部策略键沿用 b8）：S2 段下跌市 S2_D（+1.24%；x=5；+3% 止盈 / −5% 止损）；
+  非下跌市 D8 已降级观察（原 S3_D8 由 735_First 替代）；Bear/下跌禁 S3_D8；
+  优先水下金叉；拦截 no_chase / 金叉日 >7% / MA120 刚破位；
 - S1/C：仅在月度执行配置的 buy_dates（S1 末交易日）从 C 组生成，过期不追；261216-v2 质量过滤与水下金叉优先；
 - A_V1（内部策略键沿用 d_v1）：Bear/非下跌做（Bear +2.37%、非下跌 +1.11%）、下跌不做（+0.04%）；
 - A_V2（内部策略键沿用 d_v2）：Bear/下跌市可执行（下跌 +0.88%、Bear +0.95%）；非下跌仅观察；A 块不去重，但同票同月合计 ≤1/2；
-- 退出：止损 / 破月初价 / 目标 / S5 减仓 / S6 清仓 / 261216-v2 分段持有期 x 到期（735_First=12、S1=10、S2=5，仅主策略且明确带 hold_days 或 entry_segment 的新仓）；
-- 盘中 30 分钟仅作「合成日线」雷达：09:30–14:00 雷达期不下单；14:30 尾盘确认期可执行；严禁按 30 分钟 K 线交易；
+- 退出：止损 / 破月初价 / 目标（仅 A 类、S2_D 与 manual 有目标；735_First、S1_C 不设 +3% 止盈）/ S5 减仓 / S6 清仓 /
+  261216-v2 分段持有期 x 到期（735_First=12、S1=10、S2=5，仅主策略且明确带 hold_days 或 entry_segment 的新仓）；
+- 执行修正版（2026-12-19）：
+  · 先查到期日再入场：计划退出日（持有期到期日与月末清仓日取早）≤ 可执行入场日 → 信号已过期，整笔跳过；
+  · 停牌/报价缺失延后退出：退出触发后未成交（停牌/无报价/跌停/T+1）→ 持仓记 pending_exit，
+    下一可成交报价日开盘继续退出，直到成交（数据末仍无报价的按末价估值，不伪造成交）；
+  · 同日边界 T+1：同一票同日不既卖又买；卖出资金下一交易日可用（local_match 执行）；
+  · 30 分钟实时合成日线只作观察或预警（build_intraday_intents 只产出观察记录、不生成订单）；
+    14:30 尾盘建仓属独立执行分支，不混入次日开盘基线；盘中止损不得冒充收盘确认规则；
+  · 目标价仅对信号表明确写了目标条件的 A 类（target_pct）/ S2_D / manual 生效；
+    735_First、S1_C 无 target，不追加 +3% 止盈；
+  · MA7 限价只能作为独立执行分支（基线仍次日开盘；Bear 市不挂 MA7 回踩单）；
 - 已持仓（任意策略）不重复开仓；报告缺行/缺月度执行配置 → 阻止相关计划并告警，绝不解释成卖出；
 - 语义哈希只覆盖交易字段（排除 generated_at 等展示字段）：同语义幂等、修订生新计划。
 """
@@ -215,17 +226,39 @@ def _hold(h: dict) -> dict:
             ("code", "strategy", "weight", "stop", "target",
              "stop_pct", "target_pct", "entry_date",
              "entry_ref", "approx_entry", "month_id", "trailing_updated",
-             "is_probe", "weight_target", "entry_segment", "hold_days")}
+             "is_probe", "weight_target", "entry_segment", "hold_days",
+             "pending_exit")}
+
+
+def _planned_exit_date(hold_days, execute_date: str | None,
+                       trade_dates: list[str] | None,
+                       final_liq: str) -> str | None:
+    """计划退出日 = min(持有期到期日, 月末清仓日)；无法确定返回 None。
+
+    执行修正版 #1：先检查到期日，再决定入场——计划退出日不晚于可执行入场日
+    则该信号已过期，整笔跳过（不得在到期日或到期日之后买入）。
+    """
+    cands: list[str] = []
+    if hold_days and int(hold_days) > 0 and execute_date:
+        hd = pcal.add_trading_days(execute_date, int(hold_days) - 1, trade_dates)
+        if hd:
+            cands.append(hd)
+    if final_liq:
+        cands.append(final_liq)
+    return min(cands) if cands else None
 
 
 def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
-                  trade_dates: list[str] | None = None) -> dict:
+                  trade_dates: list[str] | None = None,
+                  execute_date: str | None = None) -> dict:
     """纯函数：报告 + 月度规则 + 当前持仓 → {buys, exits, holds, excluded, warnings, ...}。
 
     held: 活跃持仓（含 adopted 基线仓；weight 取自最近一次成功回读）；
     month_positions: 本月全部开仓记录（含已平仓，供同月去重）；
     trade_dates: 升序交易日历（用于 261216-v2 分段持有期 x 到期判断）；
-    holds 可能带 trailing_updated=True（S4+ 移动止损只上移，引擎负责回写）。
+    execute_date: 计划可执行入场日（用于执行修正版「先查到期日再入场」，None 跳过该检查）；
+    holds 可能带 trailing_updated=True（S4+ 移动止损只上移，引擎负责回写）；
+    holds 可能带 pending_exit：前次退出因停牌/无报价未成交，下一可成交报价日继续退出。
     """
     rep = N.normalize_report(rep)
     rows = {str(r.get("code")): r for r in rep.get("rows") or [] if r.get("code")}
@@ -258,19 +291,25 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
     holds: list[dict] = []
     held_codes: set[str] = set()
 
-    # ---- 1) 持仓退出（报告缺行情不卖，只告警） ----
+    # ---- 1) 持仓退出（报告缺行情不卖，只告警；pending_exit 延后退出） ----
     for h in sorted(held, key=lambda x: x.get("code") or ""):
         code = str(h.get("code") or "")
         strategy = str(h.get("strategy") or "")
         row = rows.get(code)
         close = (row or {}).get("close")
+        pending = str(h.get("pending_exit") or "")
         if row is None or close is None:
-            warnings.append(f"{code}: 报告缺行情，退出检查跳过（不卖）")
+            if pending:
+                warnings.append(
+                    f"{code}: 退出待成交（{pending}）但停牌/无报价，延后至下一可成交报价日开盘退出")
+                h = {**h, "pending_exit": pending}
+            else:
+                warnings.append(f"{code}: 报告缺行情，退出检查跳过（不卖）")
             holds.append(_hold(h))
             held_codes.add(code)
             continue
-        reason = None
-        if strategy in MAIN_STRATEGIES or strategy == "adopted":
+        reason = f"退出待成交续执行：{pending}" if pending else None
+        if reason is None and (strategy in MAIN_STRATEGIES or strategy == "adopted"):
             bl = row.get("break_level")
             if bl is not None and close < float(bl):
                 reason = f"收盘 {close} < 破月初价 {bl}"
@@ -278,7 +317,8 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
             stop = h.get("stop")
             if stop is not None and close < float(stop):
                 reason = f"收盘 {close} < 止损 {stop}"
-        if reason is None and (strategy in D_STRATEGIES or strategy == "manual"):
+        # 目标价只对信号表明确写了目标条件的策略生效（A 类 / S2_D 的 target_pct / manual；735_First、S1_C 无 target）
+        if reason is None:
             tgt = h.get("target")
             if tgt is not None and close >= float(tgt):
                 reason = f"收盘 {close} ≥ 目标 {tgt}"
@@ -383,9 +423,10 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
             adjusted_holds.append(h)
         holds = adjusted_holds
 
-    # ---- 4) 新买（策略优先级；同月去重；总仓上限） ----
+    # ---- 4) 新买（策略优先级；同月去重；总仓上限；当日卖出的票同日不买回） ----
     total = round(sum(float(h.get("weight") or 0.0) for h in holds), 4)
     opened = {(str(m.get("strategy")), str(m.get("code"))) for m in month_positions}
+    exit_codes = {str(e.get("code")) for e in exits}
 
     def _try_buy(strategy: str, code: str, row: dict, weight: float, why: str) -> None:
         nonlocal total
@@ -399,22 +440,37 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
             excluded.append({"code": code, "strategy": strategy,
                              "reason": "已持仓（任意策略不重复开仓）"})
             return
+        if code in exit_codes:
+            excluded.append({"code": code, "strategy": strategy,
+                             "blocked_reason": "same_day_exit",
+                             "reason": "同日不可既卖又买（执行修正版 #3：买入与卖出必须发生在不同交易日）"})
+            return
         if (strategy, code) in opened:
             excluded.append({"code": code, "strategy": strategy,
                              "reason": "本月已开过仓（不重复）"})
             return
+        st = strategies[strategy]
+        hold_days = _resolve_hold_days(strategy, seg_id, rules) if strategy in MAIN_STRATEGIES else None
+        # 执行修正版 #1：先检查到期日，再决定入场（计划退出日 ≤ 可执行入场日 → 信号已过期，整笔跳过）
+        if execute_date:
+            planned_exit = _planned_exit_date(hold_days, execute_date, trade_dates, final_liq)
+            if planned_exit and planned_exit <= execute_date:
+                excluded.append({
+                    "code": code, "strategy": strategy,
+                    "blocked_reason": "signal_expired",
+                    "reason": (f"信号已过期：计划退出日 {planned_exit} ≤ 可执行入场日 {execute_date}"
+                               f"（执行修正版：不得在到期日或之后买入）")})
+                return
         if total + weight > cap + 1e-9:
             excluded.append({"code": code, "strategy": strategy,
                              "reason": f"总仓 {total:.1f}%+{weight:.1f}% 超 {cap:.0f}% 上限"})
             return
-        st = strategies[strategy]
         stop_pct = float(st.get("stop_pct", -5.0))
         tgt_pct = st.get("target_pct")
         entry_ref = float(row.get("close"))
         stop = round(entry_ref * (1 + stop_pct / 100.0), 2)
         target = (round(entry_ref * (1 + float(tgt_pct) / 100.0), 2)
                   if tgt_pct is not None else None)
-        hold_days = _resolve_hold_days(strategy, seg_id, rules) if strategy in MAIN_STRATEGIES else None
         buys.append({
             "code": code, "name": row.get("name"), "strategy": strategy,
             "weight": weight, "reason": why,
@@ -586,13 +642,14 @@ def build_intents(rep: dict, rules: dict, held: list, month_positions: list,
 
 def build_intraday_intents(rep: dict, rules: dict, held: list,
                            month_positions: list) -> dict:
-    """盘中意图（INTRADAY 档）：261216-v2 §7.3「30 分钟实时合成日线」规范。
+    """盘中意图（INTRADAY 档）：261216-v2 §7.3 + 执行修正版（2026-12-19）#4/#5。
 
-    - 09:30–14:00 雷达期（asof_time < 14:30）：只标记观察/异动，不下单；
-    - 14:30 尾盘确认期（asof_time == 14:30）：合成日线满足段末信号
-      （735_First / S1_C / A_V1 / A_V2）→ 尾盘建仓（[可执行指令]），规避次日隔夜高开；
-    - 严禁按 30 分钟 K 线交易（信号一律由报告合成日线指标判定，本函数只读报告行）；
-    - 已持仓 / 本月已开过仓不重复；段规则（S4+ 禁买）与总仓上限与 EOD 一致。
+    30 分钟实时合成日线只作观察或预警，**不生成订单**（返回 buys 永远是空列表）：
+    - 09:30–14:00 雷达期：只标记观察/异动；
+    - 14:30 收盘前合成日线满足段末信号：只生成观察记录（observations）；
+      14:30 提前建仓属于不同的入场方式，必须作为独立执行分支单独记录和评估，
+      不得与次日开盘回测混为一组；
+    - 持仓的盘中止损也不得冒充「收盘确认、下一报价日开盘退出」的历史规则。
     """
     rep = N.normalize_report(rep)
     regime = (rep.get("index_filter") or {}).get("regime") or "Bear"
@@ -603,88 +660,56 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
     strategies = rules.get("strategies") or {}
     regime_cls = _regime_class(rep)
     baseline_bucket = _baseline_bucket(rep)
-    buys: list[dict] = []
-    excluded: list[dict] = []
-    warnings: list[str] = []
-    base_out = {"regime": regime, "segment_id": seg_id,
+    observations: list[dict] = []
+    base_out = {"buys": [], "observations": observations, "excluded": [],
+                "regime": regime, "segment_id": seg_id,
                 "total_weight_cap": cap,
                 "total_after": round(sum(float(h.get("weight") or 0.0) for h in held), 2)}
 
-    # 261216-v2：雷达期（14:30 之前）只观察不下单；严禁把信号降级为 30 分钟 K 线
-    if asof_time != "14:30":
-        return {"buys": [], "excluded": [],
-                "warnings": [f"{asof_time or '盘中'} 雷达期：合成日线仅标记观察/异动，不下单"
-                             f"（261216-v2 §7.3：仅 14:30 尾盘确认期可执行）"],
-                **base_out}
-    if not new_buy_allowed(rules, seg_id):
-        return {"buys": [], "excluded": [],
-                "warnings": [f"段 {seg_id or '—'} 全策略禁止新开仓/加仓"], **base_out}
+    def _observe(strategy: str, row: dict, why: str, extra_reason: str = "") -> None:
+        observations.append({
+            "code": str(row.get("code")), "name": row.get("name"),
+            "strategy": strategy, "signal_only": True,
+            "blocked_reason": "intraday_observe",
+            "asof_time": asof_time or "", "entry_ref": row.get("close"),
+            "reason": f"[观察记录｜不生成订单] {why}{extra_reason}"})
 
-    total = round(sum(float(h.get("weight") or 0.0) for h in held), 2)
+    if asof_time != "14:30":
+        for r in (rep.get("rows") or []):
+            if r.get("first735") and str(r.get("first735_date") or "") == signal_date:
+                _observe("first735", r,
+                         f"735_First 雷达观察（{r.get('first735_state') or '735'}）")
+        return {**base_out,
+                "warnings": [f"{asof_time or '盘中'} 雷达期：合成日线仅标记观察/异动，不下单"
+                             f"（261216-v2 §7.3 + 执行修正版 #4：30 分钟数据只作观察或预警）"]}
+
+    # 14:30 尾盘观察：合成日线满足段末信号 → 只生成观察记录（不生成订单）
     held_codes = {str(h.get("code")) for h in held}
     opened = {(str(m.get("strategy")), str(m.get("code"))) for m in month_positions}
-    ma120_break = _is_ma120_fresh_break(rep)
+    seg_block = "" if new_buy_allowed(rules, seg_id) else f"（段 {seg_id or '—'} 禁新开仓）"
 
-    def _tail_buy(strategy: str, code: str, row: dict, weight: float, why: str) -> None:
-        nonlocal total
-        if code in held_codes:
-            excluded.append({"code": code, "strategy": strategy,
-                             "reason": "已持仓（含今日已买入）"})
-            return
-        if (strategy, code) in opened:
-            excluded.append({"code": code, "strategy": strategy,
-                             "reason": "本月已开过仓（不重复）"})
-            return
-        if total + weight > cap + 1e-9:
-            excluded.append({"code": code, "strategy": strategy,
-                             "reason": f"总仓 {total:.1f}%+{weight:.1f}% 超 {cap:.0f}% 上限"})
-            return
-        st = strategies[strategy]
-        stop_pct = float(st.get("stop_pct", -5.0))
-        tgt_pct = st.get("target_pct")
-        entry_ref = float(row.get("close"))
-        hold_days = _resolve_hold_days(strategy, seg_id, rules) \
-            if strategy in MAIN_STRATEGIES else None
-        buys.append({
-            "code": code, "name": row.get("name"), "strategy": strategy,
-            "weight": weight, "probe": False, "tail_confirm": True,
-            "reason": why + "｜14:30 合成日线尾盘确认",
-            "entry_ref": entry_ref,
-            "stop": round(entry_ref * (1 + stop_pct / 100.0), 2),
-            "target": (round(entry_ref * (1 + float(tgt_pct) / 100.0), 2)
-                       if tgt_pct is not None else None),
-            "stop_pct": stop_pct, "target_pct": tgt_pct,
-            "entry_segment": seg_id or None, "hold_days": hold_days,
-            "break_level": row.get("break_level"), "approx_entry": True,
-        })
-        total = round(total + weight, 2)
-        held_codes.add(code)
-
-    # 1) 735_First（非下跌市主力，261216-v2）：当日首次触发才可在尾盘建仓
     st = strategies.get("first735") or {}
     if st.get("enabled"):
         allowed = set(st.get("buy_segments") or ["S1", "S2", "S3"])
         for r in sorted((r for r in (rep.get("rows") or []) if r.get("first735")),
                         key=lambda x: -float(x.get("mtd_pct") or 0)):
             code = str(r.get("code"))
-            block = _block_reason("first735", regime_cls, baseline_bucket, seg_id)
-            if block:
-                excluded.append({"code": code, "strategy": "first735",
-                                 "blocked_reason": "regime_gate", "reason": block})
-                continue
-            if seg_id not in allowed:
-                excluded.append({"code": code, "strategy": "first735",
-                                 "reason": f"段 {seg_id or '—'} 不允许 735_First 新买"})
+            if code in held_codes or ("first735", code) in opened:
                 continue
             if str(r.get("first735_date") or "") != signal_date:
-                continue   # 非当日触发（历史触发）不在尾盘追
-            weight = float(st.get("per_name_weight", 10.0))
-            if baseline_bucket == "strong_up":
-                weight = round(weight / 2.0, 2)
-            _tail_buy("first735", code, r, weight,
-                      f"735_First 首次触发（{regime_cls}·{r.get('first735_state') or '735'}）")
+                continue
+            why = f"735_First 首次触发（{regime_cls}·{r.get('first735_state') or '735'}）"
+            block = _block_reason("first735", regime_cls, baseline_bucket, seg_id)
+            if block:
+                _observe("first735", r, why, f"；基线不可做：{block}")
+                continue
+            if seg_id not in allowed:
+                _observe("first735", r, why,
+                         f"；段 {seg_id or '—'} 禁止新开仓（no_new_buy_segments），只作观察")
+                continue
+            _observe("first735", r, why,
+                     f"{seg_block}；14:30 提前建仓属独立执行分支，不计入次日开盘基线")
 
-    # 2) S1_C（S1 末 buy_dates 当日，Bear/下跌；强上涨月 ≤1/4）
     st = strategies.get("s1c") or {}
     if st.get("enabled"):
         buy_dates = {str(d) for d in st.get("buy_dates") or []}
@@ -693,65 +718,55 @@ def build_intraday_intents(rep: dict, rules: dict, held: list,
                             key=lambda x: (0 if x.get("underwater_cross") else 1,
                                            -float(x.get("mtd_pct") or 0))):
                 code = str(r.get("code"))
-                if _is_cross_day_chase(r, st):
-                    excluded.append({"code": code, "strategy": "s1c",
-                                     "blocked_reason": "cross_day_chase",
-                                     "reason": "金叉当日涨幅 >7% 回避追入（261216-v2）"})
+                if code in held_codes or ("s1c", code) in opened:
                     continue
+                why = f"S1 末 C 组（{regime_cls}·基准 {baseline_bucket}）"
                 block = _block_reason("s1c", regime_cls, baseline_bucket, seg_id)
-                if block:
-                    excluded.append({"code": code, "strategy": "s1c",
-                                     "blocked_reason": "regime_gate", "reason": block})
+                if block or _is_cross_day_chase(r, st):
+                    _observe("s1c", r, why, f"；基线不可做：{block or '金叉日 >7%'}")
                     continue
-                weight = float(st.get("per_name_weight", 10.0))
-                if baseline_bucket == "strong_up":
-                    weight = round(weight / 2.0, 2)
-                _tail_buy("s1c", code, r, weight,
-                          f"S1 末 C 组早买（{regime_cls}·基准 {baseline_bucket}）")
+                _observe("s1c", r, why,
+                         f"{seg_block}；14:30 提前建仓属独立执行分支，不计入次日开盘基线")
 
-    # 3) A_V1（首次收盘跌破月初价，合成日线确认）
     st = strategies.get("d_v1") or {}
     if st.get("enabled"):
         for r in sorted(rep.get("rows") or [], key=lambda x: str(x.get("code"))):
             if r.get("a_v1_state") != "first_break_today":
                 continue
             code = str(r.get("code"))
+            if code in held_codes or ("d_v1", code) in opened:
+                continue
+            why = f"A_V1 首次收盘跌破月初价（{regime_cls}）"
             block = _block_reason("d_v1", regime_cls, baseline_bucket, seg_id)
             if block:
-                excluded.append({"code": code, "strategy": "d_v1",
-                                 "blocked_reason": "regime_gate", "reason": block})
+                _observe("d_v1", r, why, f"；基线不可做：{block}")
                 continue
-            weight = _d_weight("d_v1", regime_cls, st)
-            if baseline_bucket == "strong_up":
-                weight = round(weight / 2.0, 2)
-            _tail_buy("d_v1", code, r, weight, f"A_V1 首次收盘跌破月初价（{regime_cls}）")
+            _observe("d_v1", r, why,
+                     f"{seg_block}；14:30 提前建仓属独立执行分支，不计入次日开盘基线")
 
-    # 4) A_V2（MTM 上拐，Bear/下跌 live；非下跌仅观察）
     st = strategies.get("d_v2") or {}
     if st.get("enabled") and st.get("execution_mode") == "live":
         for r in sorted(rep.get("rows") or [], key=lambda x: str(x.get("code"))):
             if not r.get("a_v2_signal"):
                 continue
             code = str(r.get("code"))
-            block = _block_reason("d_v2", regime_cls, baseline_bucket, seg_id)
-            if block or regime_cls == "非下跌":
-                excluded.append({"code": code, "strategy": "d_v2",
-                                 "blocked_reason": "d_v2_signal_only", "signal_only": True,
-                                 "reason": block or "A_V2 非下跌仅观察（261216-v2）"})
+            if code in held_codes or ("d_v2", code) in opened:
                 continue
-            _tail_buy("d_v2", code, r, _d_weight("d_v2", regime_cls, st),
-                      f"A_V2 MTM 上拐（{regime_cls}）")
+            block = _block_reason("d_v2", regime_cls, baseline_bucket, seg_id)
+            _observe("d_v2", r, f"A_V2 MTM 上拐（{regime_cls}）",
+                     f"；基线不可做：{block or ('A_V2 非下跌仅观察' if regime_cls == '非下跌' else '')}")
 
-    return {"buys": buys, "excluded": excluded, "warnings": warnings,
-            "regime": regime, "segment_id": seg_id,
-            "total_weight_cap": cap, "total_after": total}
+    return {**base_out,
+            "warnings": ["14:30 合成日线尾盘观察：只生成观察记录，不生成订单"
+                         "（执行修正版 #4：14:30 提前建仓属独立执行分支；#5 不给持仓追加 +3% 卖出）"]}
 
 
 def build_plan(rep: dict, rules: dict, held: list, month_positions: list,
                execute_trade_date: str, portfolio_label: str,
                source_report: str, trade_dates: list[str] | None = None) -> dict:
     """组装次日调仓计划（纯函数；created_at_bjt 由引擎填）。"""
-    intents = build_intents(rep, rules, held, month_positions, trade_dates=trade_dates)
+    intents = build_intents(rep, rules, held, month_positions,
+                            trade_dates=trade_dates, execute_date=execute_trade_date)
     sh = semantic_hash(rep)
     plan_id = f"{portfolio_label}|{execute_trade_date}|{sh[:16]}"
     target: dict[str, float] = {}

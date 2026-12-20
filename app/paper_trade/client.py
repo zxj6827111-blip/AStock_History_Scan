@@ -290,7 +290,7 @@ def _run_report(path: Path, rep: dict, state_path: Path, processed: dict) -> Non
         if session in ("PM", "EOD"):
             res = engine.finalize_from_report({"json": str(path)})
         elif session == "INTRADAY":
-            res = engine.finalize_intraday({"json": str(path)})
+            res = engine.finalize_intraday({"json": str(path)})  # 执行修正版 #4：只观察不下单
         else:
             res = {"status": "skip_session"}
     except Exception as exc:  # noqa: BLE001  单份报告异常不拖垮扫描

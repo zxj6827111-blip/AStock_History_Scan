@@ -439,7 +439,10 @@ class TestExits(unittest.TestCase):
 
 
 class TestIntradayProbe(unittest.TestCase):
-    """261216-v2 盘中规范：09:30–14:00 雷达期不下单；14:30 尾盘确认期可执行（合成日线）。"""
+    """261216-v2 执行修正版 #4：30 分钟合成日线只作观察或预警，不生成订单。
+
+    09:30–14:00 雷达期只标记观察/异动；14:30 合成日线满足段末信号只生成观察记录。
+    """
 
     def _intra(self, rep, held_list=None, month_positions=None, rules=None):
         return signals.build_intraday_intents(rep, rules or make_rules(),
@@ -458,6 +461,8 @@ class TestIntradayProbe(unittest.TestCase):
         out = self._intra(rep)
         self.assertEqual(out["buys"], [])
         self.assertTrue(any("雷达期" in w for w in out["warnings"]))
+        self.assertTrue(out["observations"])
+        self.assertTrue(all(o.get("signal_only") for o in out["observations"]))
         # 14:00 仍在雷达期
         rep14 = make_report([self._735row(first735_date="2026-11-24")],
                             asof="2026-11-24", asof_time="14:00",
@@ -465,46 +470,46 @@ class TestIntradayProbe(unittest.TestCase):
                             proxy_regime="NonDown")
         self.assertEqual(self._intra(rep14)["buys"], [])
 
-    def test_tail_confirm_1430_buys_735(self):
-        # 14:30 尾盘确认期：合成日线满足 735_First → 尾盘建仓（满额，不是 1/3 试探）
+    def test_tail_1430_only_observes_never_orders(self):
+        # 14:30 合成日线满足 735_First → 只生成观察记录，不生成订单（独立执行分支）
         rep = make_report([self._735row()], asof="2026-11-24",
                           asof_time="14:30", session="INTRADAY", seg_id="S3",
                           proxy_regime="NonDown")
         out = self._intra(rep)
-        self.assertEqual(len(out["buys"]), 1)
-        b = out["buys"][0]
-        self.assertEqual((b["code"], b["strategy"]), ("000003.SZ", "first735"))
-        self.assertEqual(b["weight"], 10.0)
-        self.assertFalse(b.get("probe"))
-        self.assertTrue(b.get("tail_confirm"))
-        self.assertEqual(b["stop"], 9.5)      # close × 0.95
-        self.assertEqual(b["hold_days"], 12)
-        self.assertIsNone(b["target_pct"])    # 735_First 不设 +3% 止盈
+        self.assertEqual(out["buys"], [])          # 不生成订单
+        self.assertTrue(out["observations"])
+        o = out["observations"][0]
+        self.assertEqual((o["code"], o["strategy"]), ("000003.SZ", "first735"))
+        self.assertTrue(o.get("signal_only"))
+        self.assertEqual(o["blocked_reason"], "intraday_observe")
+        self.assertIn("不生成订单", o["reason"])
+        self.assertIn("独立执行分支", o["reason"])
+        self.assertTrue(any("观察" in w for w in out["warnings"]))
 
-    def test_tail_confirm_blocked_in_bear_regime(self):
-        # 261216-v2：735_First 严禁 Bear/下跌，14:30 尾盘同样拦截
+    def test_tail_1430_observation_in_bear_regime_flagged_not_actionable(self):
+        # 735_First 严禁 Bear/下跌；观察记录会标注基线不可做，但仍不生成订单
         rep = make_report([self._735row()], asof="2026-11-24",
                           asof_time="14:30", session="INTRADAY", seg_id="S3",
                           proxy_regime="Bear")
         out = self._intra(rep)
         self.assertEqual(out["buys"], [])
-        self.assertTrue(any(x.get("blocked_reason") == "regime_gate"
-                            for x in out["excluded"]))
+        o = out["observations"][0]
+        self.assertIn("基线不可做", o["reason"])
 
-    def test_tail_confirm_dedup_held_and_opened(self):
+    def test_tail_1430_dedup_held_and_opened(self):
         rep = make_report([self._735row()], asof="2026-11-24",
                           asof_time="14:30", session="INTRADAY", seg_id="S3",
                           proxy_regime="NonDown")
         out = self._intra(rep, held_list=[held("000003.SZ", weight=10.0,
                                                entry_date="2026-11-24")])
         self.assertEqual(out["buys"], [])
-        self.assertTrue(any("已持仓" in x["reason"] for x in out["excluded"]))
+        self.assertEqual(out["observations"], [])   # 已持仓不重复观察
         out2 = self._intra(rep, month_positions=[{"strategy": "first735",
                                                   "code": "000003.SZ"}])
         self.assertEqual(out2["buys"], [])
-        self.assertTrue(any("本月已开过仓" in x["reason"] for x in out2["excluded"]))
+        self.assertEqual(out2["observations"], [])  # 本月已开过仓不重复观察
 
-    def test_tail_confirm_blocked_in_no_new_buy_segments(self):
+    def test_tail_1430_no_new_buy_segments_only_observes(self):
         for seg in ("S4", "S5", "S6"):
             with self.subTest(segment=seg):
                 rep = make_report([self._735row()], asof="2026-11-24",
@@ -512,7 +517,8 @@ class TestIntradayProbe(unittest.TestCase):
                                   proxy_regime="NonDown")
                 out = self._intra(rep)
                 self.assertEqual(out["buys"], [])
-                self.assertTrue(any("禁止" in w for w in out["warnings"]))
+                self.assertTrue(out["observations"])   # 只观察，不生成订单
+                self.assertIn("禁止", out["observations"][0]["reason"])
 
     def test_eod_top_up_confirmed_probe(self):
         # 旧式盘中试探仓（3.33%，is_probe=1）兼容：收盘仍可执行 → 目标补满 10%
@@ -595,15 +601,16 @@ class TestMethodology261213Signals(unittest.TestCase):
         self.assertTrue(any(x.get("blocked_reason") == "cross_day_chase"
                             and x["code"] == "000001.SZ" for x in out["excluded"]))
 
-        # 14:30 尾盘确认期（合成日线）：735_First 当日首次触发可执行，x=12
+        # 执行修正版 #4：14:30 合成日线只生成观察记录（不生成订单，不混入次日开盘基线）
         f735 = row735("000003.SZ", first735_date="2026-11-24")
         intra_rep = make_report([f735], asof="2026-11-24", asof_time="14:30",
                                 session="INTRADAY", seg_id="S2",
                                 proxy_regime="NonDown")
         intra = signals.build_intraday_intents(intra_rep, rules, [], [])
-        self.assertEqual([b["code"] for b in intra["buys"]], ["000003.SZ"])
-        self.assertEqual(intra["buys"][0]["hold_days"], 12)
-        self.assertEqual(intra["buys"][0]["strategy"], "first735")
+        self.assertEqual(intra["buys"], [])
+        self.assertEqual([o["code"] for o in intra["observations"]], ["000003.SZ"])
+        self.assertEqual(intra["observations"][0]["strategy"], "first735")
+        self.assertTrue(intra["observations"][0]["signal_only"])
 
         c_bad = row("000003.SZ", group="C", mtd=3.0, mtm=-1.0,
                     cross_day_chase=True, golden_cross_day_pct=7.5)
@@ -727,6 +734,87 @@ class TestMethodology261213Signals(unittest.TestCase):
         self.assertEqual(pcal.trading_days_held("2026-12-10", "2026-12-14", dates), 3)
         # 超出日历的部分按工作日顺延估算（12-15 周二、12-16 周三）
         self.assertEqual(pcal.trading_days_held("2026-12-10", "2026-12-16", dates), 5)
+
+    def test_add_trading_days(self):
+        dates = ["2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15"]
+        self.assertEqual(pcal.add_trading_days("2026-12-10", 1, dates), "2026-12-11")
+        self.assertEqual(pcal.add_trading_days("2026-12-10", 3, dates), "2026-12-15")
+        # 超出日历按工作日顺延（12-16 周三、12-17 周四）
+        self.assertEqual(pcal.add_trading_days("2026-12-10", 5, dates), "2026-12-17")
+
+
+class TestExecutionCorrection261219(unittest.TestCase):
+    """261216-v2 执行修正版（2026-12-19）：先查到期日、停牌延后退出、同日 T+1、目标价边界。"""
+
+    def _intents(self, rep, held_list=None, rules=None, trade_dates=None,
+                 execute_date=None, month_positions=None):
+        return signals.build_intents(
+            rep, rules or make_rules(), held_list or [], month_positions or [],
+            trade_dates=trade_dates, execute_date=execute_date)
+
+    def test_expired_signal_skipped_before_entry(self):
+        # 执行修正版 #1：计划退出日 ≤ 可执行入场日 → 整笔跳过（不得在到期日或之后买入）
+        r = row735(first735_date="2026-11-20")
+        rep = make_report([r], asof="2026-11-20", seg_id="S3", proxy_regime="NonDown")
+        rules = make_rules()
+        rules["final_liquidate_date"] = "2026-11-20"   # 月末清仓日 = 可执行入场日
+        out = self._intents(rep, rules=rules, execute_date="2026-11-20")
+        self.assertEqual(out["buys"], [])
+        self.assertTrue(any(x.get("blocked_reason") == "signal_expired"
+                            for x in out["excluded"]))
+        # 有到期余量时正常放行
+        out2 = self._intents(rep, rules=rules, execute_date="2026-11-19")
+        self.assertEqual([b["code"] for b in out2["buys"]], ["000003.SZ"])
+
+    def test_expired_when_hold_period_ends_on_or_before_entry(self):
+        # 持有期 x=1 且入场即到期 → 计划退出日（当日）≤ 入场日 → 跳过
+        r = row735(first735_date="2026-11-20")
+        rep = make_report([r], asof="2026-11-20", seg_id="S3", proxy_regime="NonDown")
+        rules = make_rules()
+        rules["strategies"]["first735"]["hold_days"] = 0   # x<=0 → 用月末清仓日判断
+        rules["final_liquidate_date"] = "2026-11-25"
+        out = self._intents(rep, rules=rules, execute_date="2026-11-20",
+                            trade_dates=["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25"])
+        self.assertEqual(len(out["buys"]), 1)   # x 未配置/0 时不触发到期检查
+
+    def test_suspended_pending_exit_retried_next_quote(self):
+        # 执行修正版 #2：停牌/无报价 → pending_exit；下一可报价日继续退出；数据末无报价不伪造成交
+        h = {**held("000001.SZ", strategy="b8", stop=9.5), "pending_exit": "收盘 9.0 < 止损 9.5"}
+        rep_none = make_report([row("000002.SZ")], asof="2026-11-24")
+        out = self._intents(rep_none, held_list=[h])
+        self.assertEqual(out["exits"], [])
+        self.assertEqual(out["holds"][0].get("pending_exit"), "收盘 9.0 < 止损 9.5")
+        self.assertTrue(any("延后至下一可成交报价日" in w for w in out["warnings"]))
+        # 下一日恢复报价 → 继续退出（reason 带「退出待成交续执行」）
+        rep_back = make_report([row("000001.SZ", close=10.0, month_open=10.0)], asof="2026-11-25")
+        out2 = self._intents(rep_back, held_list=[h])
+        self.assertEqual([e["code"] for e in out2["exits"]], ["000001.SZ"])
+        self.assertIn("退出待成交续执行", out2["exits"][0]["reason"])
+
+    def test_same_day_exit_blocks_rebuy(self):
+        # 执行修正版 #3：同日不可既卖又买
+        r_buy = row("000001.SZ", group="D", d_v1_state="first_break_today", close=8.0)
+        rep = make_report([r_buy], asof="2026-11-24", seg_id="S3")
+        h = held("000001.SZ", strategy="d_v1", stop=9.0, target=10.3)
+        out = self._intents(rep, held_list=[h], rules=None)
+        # 目标/止损触发退出后，该票同日不再新买
+        self.assertEqual([e["code"] for e in out["exits"]], ["000001.SZ"])
+        self.assertEqual(out["buys"], [])
+        self.assertTrue(any(x.get("blocked_reason") == "same_day_exit"
+                            for x in out["excluded"]))
+
+    def test_target_only_for_strategies_with_target_configured(self):
+        # 执行修正版 #5：735_First / S1_C 无 target，不得追加 +3% 止盈
+        rep = make_report([row("000001.SZ", close=10.5, month_open=10.0, mtd=5.0, mtm=3.0)],
+                          asof="2026-11-24", seg_id="S3", proxy_regime="NonDown")
+        h735 = held("000001.SZ", strategy="first735", stop=9.0, target=None)
+        out = self._intents(rep, held_list=[h735])
+        self.assertEqual(out["exits"], [])
+        # A_V1 带 target 仍会触发目标退出
+        h_dv1 = held("000002.SZ", strategy="d_v1", stop=9.0, target=10.3)
+        rep2 = make_report([row("000002.SZ", close=10.5, month_open=10.0)], asof="2026-11-24")
+        out2 = self._intents(rep2, held_list=[h_dv1])
+        self.assertIn("目标", out2["exits"][0]["reason"])
 
 
 if __name__ == "__main__":
