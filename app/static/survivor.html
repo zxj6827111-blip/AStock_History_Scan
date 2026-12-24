@@ -356,12 +356,88 @@
     .sv-tabs { width: 100%; }
     .sv-tab { flex: 1 1 0; padding: 0 6px; }
   }
+
+  /* 多指标切换（2026-12-23）：指标标签条与双回踩页局部样式 */
+  .sv-indicator-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 14px; }
+  .sv-indicator-title { font-size: 15px; font-weight: 750; color: var(--text-main); letter-spacing: .2px; }
+  .sv-indicator-bar .sv-tabs { margin-right: 2px; }
+  .sv-indicator-note { font-size: 11.5px; color: var(--text-muted); }
+  .dp-root { display: flex; flex-direction: column; gap: 14px; }
+  .dp-hidden { display: none !important; }
+  .dp-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 20px; }
+  .dp-kicker { font-size: 12px; font-weight: 650; color: var(--accent-indigo); margin-bottom: 4px; }
+  .dp-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+  .dp-title-row h2 { margin: 0; font-size: 23px; font-weight: 750; color: var(--text-main); }
+  .dp-subtitle { margin: 7px 0 0; font-size: 13px; color: var(--text-sub); line-height: 1.55; }
+  .dp-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+  .dp-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .dp-metric { border: 1px solid var(--border-main); border-radius: 11px; padding: 11px 13px; background: var(--bg-card-sub); min-width: 0; }
+  .dp-metric .k { display: block; font-size: 11.5px; color: var(--text-sub); margin-bottom: 4px; }
+  .dp-metric .v { display: block; font-size: 22px; font-weight: 750; color: var(--text-main); font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .dp-metric .d { display: block; margin-top: 4px; font-size: 11px; color: var(--text-muted); }
+  .dp-metric.main .v { color: #f87171; }
+  .dp-metric.warn .v { color: #fbbf24; }
+  .dp-metric.obs .v { color: #60a5fa; }
+  html.light .dp-metric.main .v { color: #b91c1c; }
+  html.light .dp-metric.warn .v { color: #b45309; }
+  html.light .dp-metric.obs .v { color: #1d4ed8; }
+  .dp-density { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; font-size: 13px; color: var(--text-sub); }
+  .dp-density strong { color: var(--text-main); font-variant-numeric: tabular-nums; }
+  .dp-section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }
+  .dp-section-head h3 { margin: 0; font-size: 16px; font-weight: 720; color: var(--text-main); }
+  .dp-list { display: flex; flex-direction: column; gap: 8px; }
+  .dp-item { border: 1px solid var(--border-main); border-radius: 11px; background: var(--bg-card-sub); overflow: hidden; }
+  .dp-item > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: minmax(150px, 1.25fr) minmax(120px, 1fr) repeat(3, minmax(100px, .8fr)) auto; gap: 8px 12px; align-items: center; padding: 10px 12px; }
+  .dp-item > summary::-webkit-details-marker { display: none; }
+  .dp-item > summary:hover { background: var(--bg-hover); }
+  .dp-item .dp-stock { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .dp-item .dp-code { font-size: 12px; color: var(--accent-indigo); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .dp-item .dp-name { font-size: 13.5px; font-weight: 650; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dp-kv { font-size: 12px; color: var(--text-sub); line-height: 1.4; }
+  .dp-kv b { display: block; font-size: 13px; color: var(--text-main); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .dp-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border-sub); background: var(--bg-card); color: var(--text-sub); white-space: nowrap; }
+  .dp-badge.main { color: #f87171; border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.12); }
+  .dp-badge.control { color: #fbbf24; border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.12); }
+  .dp-badge.obs { color: #60a5fa; border-color: rgba(59,130,246,.45); background: rgba(59,130,246,.12); }
+  .dp-badge.bad { color: var(--stock-flat); border-color: var(--stock-flat-border); background: var(--stock-flat-bg); }
+  html.light .dp-badge.main { color: #b91c1c; border-color: #fca5a5; background: #fee2e2; }
+  html.light .dp-badge.control { color: #b45309; border-color: #fcd34d; background: #fef3c7; }
+  html.light .dp-badge.obs { color: #1d4ed8; border-color: #93c5fd; background: #dbeafe; }
+  .dp-item-body { border-top: 1px solid var(--border-main); padding: 10px 12px 12px; font-size: 12.5px; color: var(--text-sub); line-height: 1.65; }
+  .dp-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 6px 18px; }
+  .dp-detail-grid div b { color: var(--text-main); font-weight: 650; }
+  .dp-basis { margin: 8px 0 0; padding: 7px 9px; border-radius: 8px; background: var(--bg-card); border: 1px dashed var(--border-sub); color: var(--text-main); }
+  .dp-empty { padding: 12px; border: 1px dashed var(--border-sub); border-radius: 10px; color: var(--text-muted); font-size: 12.5px; }
+  .dp-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .dp-search-row input { min-width: 220px; }
+  .dp-search-out { margin-top: 10px; }
+  .dp-fail-list { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0; }
+  .dp-fail { display: inline-flex; padding: 2px 7px; border-radius: 6px; font-size: 11px; background: rgba(239,68,68,.12); color: #f87171; border: 1px solid rgba(239,68,68,.35); }
+  html.light .dp-fail { color: #b91c1c; border-color: #fca5a5; background: #fee2e2; }
+  @media (max-width: 1100px) {
+    .dp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dp-item > summary { grid-template-columns: minmax(140px, 1.3fr) repeat(2, minmax(100px, 1fr)); }
+  }
+  @media (max-width: 720px) {
+    .dp-item > summary { grid-template-columns: 1fr 1fr; }
+    .dp-item > summary .dp-stock { grid-column: 1 / -1; }
+  }
 </style>
 </head>
 <body class="min-h-screen antialiased">
 <header id="global-nav" data-active="survivor"></header>
 
 <main class="sv-wrap">
+  <section class="rv-card sv-indicator-bar" aria-label="指标切换">
+    <span class="sv-indicator-title">生存者日报</span>
+    <div class="sv-tabs" role="tablist" aria-label="指标切换">
+      <button class="sv-tab" type="button" role="tab" id="ind-tab-macd" data-indicator="macd_mtm" aria-selected="true" aria-controls="legacy-root">MACD &amp; MTM</button>
+      <button class="sv-tab" type="button" role="tab" id="ind-tab-dp" data-indicator="double_pullback" aria-selected="false" aria-controls="dp-root">底部红柱双回踩</button>
+      <button class="sv-tab" type="button" role="tab" id="ind-tab-ia" data-indicator="double_pullback_intraday" aria-selected="false" aria-controls="ia-root">30分钟监控</button>
+    </div>
+    <span class="sv-indicator-note" id="ind-switch-note">默认打开原指标；两套指标独立生成、独立展示、独立推送</span>
+  </section>
+  <div id="legacy-root" style="display:contents">
   <div id="status" class="sv-status" role="status" aria-live="polite"></div>
   <div id="sv-focus-bar" class="sv-focus-bar hidden">
     <span id="sv-focus-text"></span>
@@ -752,10 +828,174 @@
   </section>
 
   <p class="sv-footer" id="staging-note">—</p>
+  </div>
+
+  <div id="dp-root" class="dp-root dp-hidden" role="tabpanel" aria-labelledby="ind-tab-dp">
+    <div id="dp-status" class="sv-status" role="status" aria-live="polite"></div>
+    <section class="rv-card dp-head" aria-labelledby="dp-title">
+      <div>
+        <div class="dp-kicker">全市场 · 日终日报 · 规则版本 2026-12-23 试行版</div>
+        <div class="dp-title-row">
+          <h2 id="dp-title">底部红柱双回踩</h2>
+          <span class="sv-chip info" id="dp-status-chip">读取中</span>
+        </div>
+        <p class="dp-subtitle" id="dp-subtitle">沪深北全部在市 A 股；每日收盘后生成。首版只到 B 预警、观察、首次 RQ 与分组，不含模拟买卖与自动下单。</p>
+      </div>
+      <dl class="sv-facts">
+        <div class="sv-fact"><dt>数据截止</dt><dd id="dp-fact-asof">—</dd></div>
+        <div class="sv-fact"><dt>报告生成</dt><dd id="dp-fact-generated">—</dd></div>
+        <div class="sv-fact"><dt>密度分母（在市 A 股）</dt><dd id="dp-fact-universe">—</dd></div>
+        <div class="sv-fact"><dt>规则版本</dt><dd id="dp-fact-rules">—</dd></div>
+      </dl>
+    </section>
+
+    <section class="rv-card dp-controls" aria-label="双回踩报告切换">
+      <label class="sv-field" for="dp-date-sel">报告日期
+        <select class="sv-select" id="dp-date-sel" aria-label="选择双回踩报告日期"></select>
+      </label>
+      <div class="sv-actions">
+        <button class="sv-btn primary" id="dp-latest-btn" type="button">回到最新</button>
+        <a class="sv-link-btn" id="dp-md-link" href="/api/survivor/export?indicator=double_pullback&name=latest.md">下载 Markdown</a>
+      </div>
+      <p class="sv-control-note" id="dp-control-note">每日一份日终报告；零命中也会生成并发送飞书卡片。</p>
+    </section>
+
+    <section class="rv-card" aria-label="双回踩核心指标">
+      <div class="dp-metrics">
+        <div class="dp-metric"><span class="k">全市场股票</span><span class="v" id="dp-m-universe">—</span><span class="d">判定日在市 A 股名单（含 ST/停牌）</span></div>
+        <div class="dp-metric warn"><span class="k">今日新增预警</span><span class="v" id="dp-m-warnings">—</span><span class="d">B 预警（已去重、已前高剔除）</span></div>
+        <div class="dp-metric obs"><span class="k">观察中</span><span class="v" id="dp-m-observing">—</span><span class="d">含今日新增未触发</span></div>
+        <div class="dp-metric main"><span class="k">首次 RQ</span><span class="v" id="dp-m-rq">—</span><span class="d" id="dp-m-rq-detail">主组 / 对照组</span></div>
+      </div>
+      <div class="dp-density" style="margin-top:12px">
+        <span>五日新增预警 <strong id="dp-d-count">—</strong></span>
+        <span>预警密度 <strong id="dp-d-density">—</strong></span>
+        <span>分母 <strong id="dp-d-denom">—</strong></span>
+        <span>阈值 1%（≥<strong id="dp-d-threshold">—</strong> 只）</span>
+        <span id="dp-d-window" style="color:var(--text-muted);font-size:12px"></span>
+      </div>
+    </section>
+
+    <section class="rv-card" id="dp-sec-main" aria-labelledby="dp-h-main">
+      <div class="dp-section-head"><h3 id="dp-h-main">首次 RQ · 主组</h3><span class="dp-badge main" id="dp-c-main">0</span><span class="sv-section-sub">判定日及此前四日新增预警密度 ≥ 1%，锁定不换组</span></div>
+      <div class="dp-list" id="dp-list-main"></div>
+    </section>
+
+    <section class="rv-card" id="dp-sec-control" aria-labelledby="dp-h-control">
+      <div class="dp-section-head"><h3 id="dp-h-control">首次 RQ · 对照组</h3><span class="dp-badge control" id="dp-c-control">0</span><span class="sv-section-sub">密度 &lt; 1%；按相同规则独立记录，之后密度上升也不换组</span></div>
+      <div class="dp-list" id="dp-list-control"></div>
+    </section>
+
+    <section class="rv-card" id="dp-sec-warn" aria-labelledby="dp-h-warn">
+      <div class="dp-section-head"><h3 id="dp-h-warn">今日新增 B 预警</h3><span class="dp-badge obs" id="dp-c-warn">0</span><span class="sv-section-sub">底部 L0 + MACD 连续红柱 + 两次缩量回踩 + 红柱谷底抬高</span></div>
+      <div class="dp-list" id="dp-list-warn"></div>
+    </section>
+
+    <section class="rv-card" id="dp-sec-obs" aria-labelledby="dp-h-obs">
+      <div class="dp-section-head"><h3 id="dp-h-obs">持续观察名单</h3><span class="dp-badge obs" id="dp-c-obs">0</span><span class="sv-section-sub">d 到 d+5 共六次收盘；先查失效，再查首次 RQ</span></div>
+      <div class="dp-list" id="dp-list-obs"></div>
+    </section>
+
+    <section class="rv-card" id="dp-sec-closed" aria-labelledby="dp-h-closed">
+      <div class="dp-section-head"><h3 id="dp-h-closed">今日失效 / 过期 / 前高剔除</h3><span class="dp-badge bad" id="dp-c-closed">0</span><span class="sv-section-sub">缺报价、转 ST、红柱消失、收盘破 L2 / 超前高、到 d+5 未触发，或前高剔除（不计新增/密度）</span></div>
+      <div class="dp-list" id="dp-list-closed"></div>
+    </section>
+
+    <section class="rv-card" aria-labelledby="dp-h-search">
+      <div class="dp-section-head"><h3 id="dp-h-search">搜索股票代码或名称，查看命中或未命中原因</h3></div>
+      <div class="dp-search-row">
+        <input class="sv-input" id="dp-search-input" type="search" placeholder="如 000001 / 平安银行 / 600519.SH" autocomplete="off" aria-label="搜索股票代码或名称">
+        <button class="sv-btn primary" id="dp-search-btn" type="button">查询诊断</button>
+      </div>
+      <div class="dp-search-out" id="dp-search-out"></div>
+    </section>
+
+    <section class="rv-card" aria-labelledby="dp-h-notes">
+      <details class="sv-details" open>
+        <summary id="dp-h-notes">规则口径、数据来源与免责声明</summary>
+        <div class="sv-details-body">
+          <div id="dp-notes"></div>
+        </div>
+      </details>
+    </section>
+  </div>
+
+  <div id="ia-root" class="dp-root dp-hidden" role="tabpanel" aria-labelledby="ind-tab-ia">
+    <div id="ia-status" class="sv-status" role="status" aria-live="polite"></div>
+    <section class="rv-card dp-head" aria-labelledby="ia-title">
+      <div>
+        <div class="dp-kicker">全市场 · 盘前区间 + 盘中 8 时点观察意见 · 规则版本 1223-v2</div>
+        <div class="dp-title-row">
+          <h2 id="ia-title">底部红柱双回踩 · 30分钟监控</h2>
+          <span class="sv-chip info" id="ia-status-chip">读取中</span>
+        </div>
+        <p class="dp-subtitle" id="ia-subtitle">盘前从昨日仍有效、未首次触发的日线 B 预警筛选，推算价格区间与全天量上限；盘中每半小时给出 A/D/B/C/待核/E 观察意见。仅观察，不提前成交、不改变持仓。</p>
+      </div>
+      <dl class="sv-facts">
+        <div class="sv-fact"><dt>目标交易日</dt><dd id="ia-fact-date">—</dd></div>
+        <div class="sv-fact"><dt>时点</dt><dd id="ia-fact-time">—</dd></div>
+        <div class="sv-fact"><dt>报告生成</dt><dd id="ia-fact-generated">—</dd></div>
+        <div class="sv-fact"><dt>规则版本</dt><dd id="ia-fact-rules">—</dd></div>
+      </dl>
+    </section>
+    <section class="rv-card dp-controls" aria-label="30分钟监控报告切换">
+      <label class="sv-field" for="ia-date-sel">交易日
+        <select class="sv-select" id="ia-date-sel" aria-label="选择监控交易日"></select>
+      </label>
+      <label class="sv-field" for="ia-slot-sel">时点
+        <select class="sv-select" id="ia-slot-sel" aria-label="选择盘前或盘中时点"></select>
+      </label>
+      <div class="sv-actions">
+        <button class="sv-btn primary" id="ia-latest-btn" type="button">回到最新</button>
+        <a class="sv-link-btn" id="ia-md-link" href="/api/survivor/export?indicator=double_pullback_intraday&name=latest.md">下载 Markdown</a>
+      </div>
+      <p class="sv-control-note" id="ia-control-note">盘前 1 份 + 盘中 8 个时点快照（10:00/10:30/11:00/11:30/13:30/14:00/14:30/15:00）。</p>
+    </section>
+    <section class="rv-card" aria-label="30分钟监控概览">
+      <div class="dp-metrics">
+        <div class="dp-metric"><span class="k">监控对象</span><span class="v" id="ia-m-total">—</span><span class="d">昨日有效未触发的日线 B 预警</span></div>
+        <div class="dp-metric obs"><span class="k">可继续监控</span><span class="v" id="ia-m-monitorable">—</span><span class="d">盘前价格区间可行且量上限为正</span></div>
+        <div class="dp-metric main"><span class="k">A 重点跟踪</span><span class="v" id="ia-m-A">—</span><span class="d">收盘在区间且转强三项 + 预计量不超限</span></div>
+        <div class="dp-metric warn"><span class="k">D 风险预警</span><span class="v" id="ia-m-D">—</span><span class="d">跌破 L2 / 放量下跌 / 暂算日线红柱消失</span></div>
+      </div>
+      <div class="dp-density" style="margin-top:12px">
+        <span>B 等待确认 <strong id="ia-m-B">—</strong></span>
+        <span>C 继续观察 <strong id="ia-m-C">—</strong></span>
+        <span>待核 <strong id="ia-m-pending">—</strong></span>
+        <span>E 当日排除 <strong id="ia-m-E">—</strong></span>
+        <span>等级变化 <strong id="ia-m-changes">—</strong></span>
+      </div>
+    </section>
+    <section class="rv-card" aria-labelledby="ia-h-pre">
+      <div class="dp-section-head"><h3 id="ia-h-pre">盘前区间与量上限</h3><span class="dp-badge obs" id="ia-c-monitorable">0</span><span class="sv-section-sub">仅列可继续监控股票；其余观察股见下方明细/排除原因</span></div>
+      <div id="ia-list-pre" style="overflow-x:auto"></div>
+    </section>
+    <section class="rv-card" aria-labelledby="ia-h-rows">
+      <div class="dp-section-head"><h3 id="ia-h-rows">盘中明细（含排除/待核）</h3><span class="dp-badge" id="ia-c-total">0</span><span class="sv-section-sub">按 A→D→B→C→待核→E 排序；等级变化标注上次等级</span></div>
+      <div id="ia-list-snap" style="overflow-x:auto"></div>
+      <details class="sv-details" style="margin-top:10px"><summary>查看完整明细与口径</summary><div id="ia-list-all" style="overflow-x:auto;margin-top:8px"></div></details>
+    </section>
+    <section class="rv-card" aria-labelledby="ia-h-search">
+      <div class="dp-section-head"><h3 id="ia-h-search">搜索股票代码或名称，查看监控意见</h3></div>
+      <div class="dp-search-row">
+        <input class="sv-input" id="ia-search-input" type="search" placeholder="如 000001 / 平安银行 / 603089.SH" autocomplete="off" aria-label="搜索股票代码或名称">
+        <button class="sv-btn primary" id="ia-search-btn" type="button">查询</button>
+      </div>
+      <div class="dp-search-out" id="ia-search-out"></div>
+    </section>
+    <section class="rv-card" aria-labelledby="ia-h-notes">
+      <details class="sv-details" open>
+        <summary id="ia-h-notes">规则口径、数据来源与免责声明</summary>
+        <div class="sv-details-body"><div id="ia-notes"></div></div>
+      </details>
+    </section>
+  </div>
 </main>
 
 <script src="main_return.js?v=1"></script>
-<script src="/static/nav_shell.js?v=1.0.14"></script>
-<script src="survivor.js?v=2.9.0"></script>
+<script src="/static/nav_shell.js?v=1.0.15"></script>
+<script src="survivor.js?v=2.9.2"></script>
+<script src="double_pullback.js?v=1.0.2"></script>
+<script src="dp_intraday_monitor.js?v=1.0.0"></script>
 </body>
 </html>

@@ -28,6 +28,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -39,6 +41,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BJT = timezone(timedelta(hours=8))
+# 与 app/double_pullback/config.py 的 REPORT_REVISION 保持一致：旧错误包无此标记
+DP_REPORT_REVISION = "20261223-r2"
+DP_ACTIVE_DIR = "survivor_report_v1/indicators/double_pullback"
+DP_QUARANTINE_DIR = "survivor_report_v1/indicators/_quarantine_bad_dp"
 HERE = Path(__file__).resolve().parent          # .../bazi_month_relation_tengod_dev_v1/tools
 PKG_DIR = HERE.parent                            # .../bazi_month_relation_tengod_dev_v1
 QUERY_ROOT = HERE.parents[1]                     # 查询包根（客户机上能看到 Start_Windows.bat 的那层）
@@ -56,6 +62,8 @@ ALLOWED_PREFIXES = (
     "today_watch_v1/data/",
     # 2026-11-20：生存者报告产物随更新包下发（当天各档 + latest）
     "survivor_report_v1/reports/",
+    # 2026-12-23：多指标——双回踩日报/诊断/版本信息随更新包下发（只读）
+    "survivor_report_v1/indicators/",
 )
 
 AM_WINDOW = (9 * 60 + 35, 15 * 60 + 25)   # 09:35–15:25 每 20 分钟查（盘中每 30 分钟更新，含 15:05 收盘包）
@@ -232,6 +240,283 @@ def _replace_file(root: Path, rel: str, data: bytes, stamp: str) -> None:
     raise PermissionError(f"替换失败（文件被占用）：{rel} {err}")
 
 
+DP_FILE_NAME_RE = re.compile(r"^double_pullback_(\d{4}-\d{2}-\d{2})\.json$")
+DP_MD_NAME_RE = re.compile(r"^double_pullback_(\d{4}-\d{2}-\d{2})\.md$")
+DP_DIAG_NAME_RE = re.compile(r"^diagnosis_(\d{4}-\d{2}-\d{2})\.json$")
+
+
+def _valid_date_str(s) -> bool:
+    s = str(s or "")
+    if len(s) != 10:
+        return False
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").strftime("%Y-%m-%d") == s
+    except ValueError:
+        return False
+
+
+def _dp_read_json(path: Path):
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _dp_render_markdown(rep: dict):
+    """以合格 JSON 重新渲染 Markdown（与主仓 report.render_markdown 一致）；不可用时返回 None。"""
+    try:
+        app_dir = Path(__file__).resolve().parent.parent / "app"
+        if str(app_dir) not in sys.path:
+            sys.path.insert(0, str(app_dir))
+        from double_pullback.report import render_markdown  # noqa: WPS433
+        return render_markdown(rep)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _dp_md_matches(path: Path, rep: dict) -> bool | None:
+    exp = _dp_render_markdown(rep)
+    if exp is None:
+        return None
+    try:
+        return path.is_file() and path.read_bytes() == exp.encode("utf-8")
+    except OSError:
+        return False
+
+
+def _dp_report_valid(path: Path, date_str: str | None = None) -> bool:
+    """逐文件校验日报：修订标记、指标身份、状态、在市数、日期与文件名一致。"""
+    obj = _dp_read_json(path)
+    if not obj:
+        return False
+    if str(obj.get("report_revision") or "") != DP_REPORT_REVISION:
+        return False
+    if str(obj.get("indicator_id") or "") != "double_pullback":
+        return False
+    if str(obj.get("status") or "") != "ok":
+        return False
+    uc = obj.get("universe_count")
+    if isinstance(uc, bool) or not isinstance(uc, int) or uc <= 0:
+        return False
+    d = str(obj.get("asof_date") or "")
+    if not _valid_date_str(d):
+        return False
+    m = DP_FILE_NAME_RE.match(path.name)
+    if m and m.group(1) != d:
+        return False
+    if date_str is not None and d != date_str:
+        return False
+    return True
+
+
+def _dp_diag_valid(path: Path, date_str: str | None = None) -> bool:
+    """逐文件校验诊断：修订/日期/必填 count+universe_count/明细数，并与同日在市数一致。"""
+    obj = _dp_read_json(path)
+    if not obj:
+        return False
+    if str(obj.get("report_revision") or "") != DP_REPORT_REVISION:
+        return False
+    d = str(obj.get("asof_date") or "")
+    if not _valid_date_str(d):
+        return False
+    m = DP_DIAG_NAME_RE.match(path.name)
+    if m and m.group(1) != d:
+        return False
+    if date_str is not None and d != date_str:
+        return False
+    if "count" not in obj or "universe_count" not in obj:
+        return False
+    stocks = obj.get("stocks")
+    if not isinstance(stocks, dict):
+        return False
+    try:
+        declared = int(obj.get("count"))
+        universe = int(obj.get("universe_count"))
+    except (TypeError, ValueError):
+        return False
+    if declared != len(stocks) or universe != declared:
+        return False
+    # 若同日报告存在且合格，诊断在市数必须与报告一致；孤立诊断（报告缺失/不合格）
+    # 保留原件但不在此处误判为合格，读取端会依赖同日合格日报拒绝查询。
+    rep_path = path.parent / f"double_pullback_{d}.json"
+    if rep_path.is_file() and _dp_report_valid(rep_path, d):
+        rep = _dp_read_json(rep_path) or {}
+        try:
+            if int(rep.get("universe_count")) != universe:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _dp_valid_report_dates(reports: Path) -> list[str]:
+    dates = []
+    for p in reports.glob("double_pullback_????-??-??.json"):
+        m = DP_FILE_NAME_RE.match(p.name)
+        if m and _dp_report_valid(p, m.group(1)):
+            dates.append(m.group(1))
+    return sorted(set(dates))
+
+
+def _dp_latest_json_ok(reports: Path, latest_date: str) -> bool:
+    """latest.json 必须带修订标记、日期为最新有效日、内容与最新日报一致。"""
+    lj = reports / "latest.json"
+    latest_rep = reports / f"double_pullback_{latest_date}.json"
+    if not lj.is_file() or not latest_rep.is_file():
+        return False
+    obj = _dp_read_json(lj)
+    rep = _dp_read_json(latest_rep)
+    if not obj or not rep:
+        return False
+    if str(obj.get("report_revision") or "") != DP_REPORT_REVISION:
+        return False
+    return obj == rep
+
+
+def _dp_latest_md_ok(reports: Path, latest_date: str) -> bool:
+    lm = reports / "latest.md"
+    if not lm.is_file():
+        return False
+    rep = _dp_read_json(reports / f"double_pullback_{latest_date}.json")
+    if not rep:
+        return False
+    return bool(_dp_md_matches(lm, rep))
+
+
+def _dp_report_revision(path: Path) -> str:
+    obj = _dp_read_json(path)
+    return str(obj.get("report_revision") or "") if obj else ""
+
+
+def _quarantine_legacy_dp(root: Path, stamp: str) -> str:
+    """把旧错误包遗留/不合格的双回踩文件移出默认展示（保留原件，不删除）。
+
+    - 没有任何带本版修订标记的有效日报：整个活动目录移入隔离区（旧包/干净包场景）；
+    - 有有效日报但存在混存：逐文件移走无修订标记、日期错配、内容不一致的
+      日报/对应 MD/诊断/latest.json/latest.md，保留合格 r2 文件。
+    """
+    active = root / DP_ACTIVE_DIR
+    if not active.is_dir():
+        return ""
+    reports = active / "reports"
+    if not reports.is_dir():
+        return ""
+    valid_dates = _dp_valid_report_dates(reports)
+    base = root / DP_QUARANTINE_DIR / stamp
+    if not valid_dates:
+        if not any(reports.iterdir()):
+            return ""
+        base.mkdir(parents=True, exist_ok=True)
+        dst = base / "double_pullback"
+        i = 1
+        while dst.exists():
+            i += 1
+            dst = base / f"double_pullback_{i}"
+        try:
+            shutil.move(str(active), str(dst))
+        except OSError as exc:
+            _log(root, f"双回踩旧报告隔离失败（保留原处）：{type(exc).__name__}: {exc}",
+                 also_print=False)
+            return ""
+        _log(root, f"双回踩旧版/未校验报告已移出默认展示（原件保留于 {dst}）",
+             also_print=False)
+        return str(dst)
+
+    latest_date = valid_dates[-1]
+    dst = base / "legacy_files"
+    i = 1
+    while dst.exists():
+        i += 1
+        dst = base / f"legacy_files_{i}"
+    moved = 0
+    moved_names: set[str] = set()
+
+    def _move(q: Path) -> None:
+        nonlocal moved
+        if not q.is_file() or q.name in moved_names:
+            return
+        dst.mkdir(parents=True, exist_ok=True)
+        target = dst / q.name
+        if target.exists():
+            target = dst / f"{q.stem}_{time.time_ns()}{q.suffix}"
+        try:
+            shutil.move(str(q), str(target))
+            moved += 1
+            moved_names.add(q.name)
+        except OSError as exc:
+            _log(root, f"双回踩旧文件隔离失败 {q.name}："
+                       f"{type(exc).__name__}: {exc}", also_print=False)
+
+    def _repair_after_quarantine(md_path: Path, rep: dict) -> None:
+        """隔离旧 Markdown 后，以合格 JSON 重新生成正确文件（保留隔离原件）。"""
+        exp = _dp_render_markdown(rep)
+        if exp is None:
+            return
+        try:
+            tmp = md_path.with_name(md_path.name + ".new")
+            tmp.write_bytes(exp.encode("utf-8"))
+            os.replace(tmp, md_path)
+        except OSError:
+            pass
+
+    for p in sorted(reports.iterdir(), key=lambda x: x.name):
+        if not p.is_file():
+            continue
+        name = p.name
+        m = DP_FILE_NAME_RE.match(name)
+        if m:
+            if not _dp_report_valid(p, m.group(1)):
+                _move(p)
+                _move(p.with_suffix(".md"))
+            else:
+                rep = _dp_read_json(p) or {}
+                md_path = p.with_suffix(".md")
+                same = _dp_md_matches(md_path, rep)
+                if same is False:
+                    _move(md_path)
+                    _repair_after_quarantine(md_path, rep)
+            continue
+        m = DP_MD_NAME_RE.match(name)
+        if m:
+            j = p.with_suffix(".json")
+            if not (j.is_file() and _dp_report_valid(j, m.group(1))):
+                _move(p)
+            else:
+                rep = _dp_read_json(j) or {}
+                if _dp_md_matches(p, rep) is False:
+                    _move(p)
+                    _repair_after_quarantine(p, rep)
+            continue
+        m = DP_DIAG_NAME_RE.match(name)
+        if m:
+            if not _dp_diag_valid(p, m.group(1)):
+                _move(p)
+            continue
+        if name == "latest.json":
+            if not _dp_latest_json_ok(reports, latest_date):
+                _move(p)
+            continue
+        if name == "latest.md":
+            if not _dp_latest_md_ok(reports, latest_date):
+                _move(p)
+                rep_latest = _dp_read_json(reports / f"double_pullback_{latest_date}.json")
+                if rep_latest:
+                    _repair_after_quarantine(p, rep_latest)
+            continue
+    # 遍历结束后单独做 latest.md 存在性检查：完全缺失时也要按最新合格日报补建
+    lm_path = reports / "latest.md"
+    if not _dp_latest_md_ok(reports, latest_date):
+        _move(lm_path)
+        rep_latest = _dp_read_json(reports / f"double_pullback_{latest_date}.json")
+        if rep_latest:
+            _repair_after_quarantine(lm_path, rep_latest)
+    if moved:
+        _log(root, f"双回踩旧版/不合格文件 {moved} 个已移出默认展示（原件保留于 {dst}）",
+             also_print=False)
+    return str(dst) if moved else ""
+
+
 def apply_package(root: Path, zpath: Path, date: str) -> tuple[int, list[str]]:
     """应用日更包：逐文件校验并替换。
 
@@ -253,6 +538,8 @@ def apply_package(root: Path, zpath: Path, date: str) -> tuple[int, list[str]]:
             rel = str(target.relative_to(root.resolve())).replace(os.sep, "/")
             _replace_file(root, rel, zf.read(name), stamp)
             count += 1
+    # 旧错误包被安装过的客户机：无修订标记的双回踩报告退出默认展示，原件备查
+    _quarantine_legacy_dp(root, stamp)
     _prune_backups(root, keep=3)
     return count, skipped
 

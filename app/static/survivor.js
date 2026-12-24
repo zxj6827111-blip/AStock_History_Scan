@@ -710,6 +710,7 @@
   }
 
   function autoTick() {
+    if (window.__survivorIndicator && window.__survivorIndicator !== "macd_mtm") return;
     if (!S.auto || S.mode !== "latest" || S.loading || document.hidden) return;
     loadLatest({ silent: true });
   }
