@@ -10,8 +10,6 @@ import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-import numpy as np
-
 CHECKPOINT_TIMES = ("10:00", "10:30", "11:00", "11:30",
                     "13:30", "14:00", "14:30", "15:00")
 TIME_TO_H = {t: i + 1 for i, t in enumerate(CHECKPOINT_TIMES)}
@@ -168,6 +166,7 @@ def compute_premarket_values(*, code: str, l2: float, closes19: list[float],
 
 
 def ema(values, n: int) -> np.ndarray:
+    import numpy as np
     vals = np.asarray(values, dtype=float)
     out = np.empty_like(vals)
     if vals.size == 0:
@@ -181,6 +180,7 @@ def ema(values, n: int) -> np.ndarray:
 
 def compute_macd(closes, fast: int = 12, slow: int = 26, signal: int = 9):
     """DIF=EMA12-EMA26；DEA=EMA9(DIF)；柱值=2*(DIF-DEA)。"""
+    import numpy as np
     arr = np.asarray(closes, dtype=float)
     if arr.size == 0:
         z = np.array([], dtype=float)
@@ -193,6 +193,7 @@ def compute_macd(closes, fast: int = 12, slow: int = 26, signal: int = 9):
 
 def macd30_series(closes) -> dict:
     """30 分钟 MACD（跨日连续）；返回最新与上一根柱值等。"""
+    import numpy as np
     arr = np.asarray(closes, dtype=float)
     n = int(arr.size)
     if n < 2:
@@ -211,6 +212,7 @@ def macd30_series(closes) -> dict:
 
 def provisional_daily_hist(closes_daily, latest_price: float) -> dict:
     """在昨日日线 MACD 状态上代入一次最新价，暂算今日日线柱值。"""
+    import numpy as np
     arr = np.asarray(closes_daily, dtype=float)
     if arr.size < 35 or not math.isfinite(float(latest_price)):
         return {"ok": False, "hist": None, "gone": False, "reason": "日线历史不足"}
@@ -236,6 +238,7 @@ def estimate_full_day_volume(current_cum_shares: float, prev_days: list[dict], h
     prev_days: [{h: {"volume": shares}, ...}]，每个元素为一整天 30m bars（1..8）。
     返回 hands（手）或 status=pending_estimate。
     """
+    import numpy as np
     ratios = []
     for day in prev_days or []:
         if not isinstance(day, dict):
